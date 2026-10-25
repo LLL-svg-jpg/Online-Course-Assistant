@@ -650,7 +650,7 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                     except Exception as exc:
                         if not getattr(adapter, "confirm_catalog_progress", False):
                             raise
-                        logger.error(f"当前课程处理失败：{Logger.summarize(exc)}")
+                        logger.log_exception("当前课程处理失败，已保留页面供检查。", exc)
                         course_processed = False
                     if course_processed:
                         studied_any = True

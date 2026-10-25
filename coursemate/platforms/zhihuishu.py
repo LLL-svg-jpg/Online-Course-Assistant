@@ -45,41 +45,34 @@ async def _player_point(control):
 
 async def player_pointer(page: Page, target, *, hover: bool = False, reveal=None) -> None:
     """只对视口中实际命中的播放器控件发送浏览器输入，不穿透遮挡。"""
+    point = await _player_point(target)
+    if point is None:
+        # 控制栏会自动收起，先原生唤出；不等待后台页面的逐帧稳定检查。
+        center = await _player_point(page.locator('#vjs_container'))
+        if center is not None:
+            await page.mouse.move(center['x'], center['y'])
+            if reveal is not None:
+                menu = await _player_point(reveal)
+                if menu is not None:
+                    await page.mouse.move(menu['x'], menu['y'])
+            for _ in range(10):
+                point = await _player_point(target)
+                if point is not None:
+                    break
+                await asyncio.sleep(.1)
+    if point is None:
+        # 真实遮挡仍保留 Playwright 的完整诊断；trial 不会点击未通过命中检查的控件。
+        if hover:
+            await target.hover(timeout=3000, trial=True)
+        else:
+            await target.click(timeout=3000, trial=True)
+        point = await _player_point(target)
+        if point is None:
+            raise PlaywrightError("播放器控件未通过可见性、唯一性或遮挡命中检查，未执行操作")
     if hover:
-        point = await _player_point(target)
-        if point is not None:
-            await page.mouse.move(point['x'], point['y'])
-            return
-    try:
-        if hover:
-            await target.hover(timeout=3000)
-        else:
-            await target.click(timeout=3000)
-    except PlaywrightError as exc:
-        if page.is_closed():
-            raise
-        point = await _player_point(target)
-        if point is None:
-            # 控件等待期间网站会收起控制栏；先原生唤出，再重新核对目标，不能点隐藏控件。
-            center = await _player_point(page.locator('#vjs_container'))
-            if center is not None:
-                await page.mouse.move(center['x'], center['y'])
-                if reveal is not None:
-                    menu = await _player_point(reveal)
-                    if menu is not None:
-                        await page.mouse.move(menu['x'], menu['y'])
-                for _ in range(10):
-                    point = await _player_point(target)
-                    if point is not None:
-                        break
-                    await asyncio.sleep(.1)
-        if point is None:
-            raise
-        logger.debug(f"播放器控件改用浏览器原生{'悬停' if hover else '点击'}：{exc}")
-        if hover:
-            await page.mouse.move(point['x'], point['y'])
-        else:
-            await page.mouse.click(point['x'], point['y'])
+        await page.mouse.move(point['x'], point['y'])
+    else:
+        await page.mouse.click(point['x'], point['y'])
 
 
 @register
@@ -351,10 +344,15 @@ class ZhihuishuAdapter(PlatformAdapter):
         """关掉进入课程时的引导弹窗，否则会挡住播放器。"""
         if self.is_mooc:
             await self.handle_playback_notice(page)
-            notice = page.locator(".el-overlay-dialog:not(.is-closing) .ai-notice-dialog:visible .btn") \
-                .filter(has_text="好的").first
-            if await notice.count():
-                await notice.click(timeout=2000)
+            if not hasattr(page, '_coursemate_notice_lock'):
+                page._coursemate_notice_lock = asyncio.Lock()
+            async with page._coursemate_notice_lock:
+                notice = page.locator(".el-overlay-dialog:not(.is-closing) .ai-notice-dialog:visible .btn") \
+                    .filter(has_text=re.compile(r"^好的$"))
+                point = await _player_point(notice)
+                if point is not None:
+                    await page.mouse.click(point['x'], point['y'])
+                    await notice.wait_for(state="hidden", timeout=2000)
             return
         if not self.is_shared:
             try:
@@ -793,6 +791,12 @@ class ZhihuishuAdapter(PlatformAdapter):
             return False
         await self.prepare_page(page)
         if self.is_mooc:
+            # 说明可能刚打开练习，关闭动画也仍会拦截目录；交给答题任务处理后再切节。
+            while (await self.detect_question(page)
+                   or await page.locator('.el-overlay-dialog.is-closing:visible').count()):
+                if owner._manual_lesson_key and owner._manual_lesson_key != lesson.key:
+                    return False
+                await asyncio.sleep(.1)
             header_handle = await lesson.handle.evaluate_handle("""el =>
                 el.closest('.el-collapse-item')?.querySelector('.el-collapse-item__header')
             """)

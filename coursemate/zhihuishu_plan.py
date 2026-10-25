@@ -334,6 +334,7 @@ class CoursePlan:
         adapter._daily_replay = True
         last_progress, last_seconds = time.monotonic(), self.watched()
         last_log = last_progress
+        switch_attempts = {}
         logger.info(f"每日学习 [{self.title}]：开始补足实际播放时长，已记录 "
                     f"{self.watched()/60:.1f}/{self.minutes} 分钟；已完成视频会正常复习。", shift=True)
         try:
@@ -386,11 +387,35 @@ class CoursePlan:
                         if index is not None:
                             following = lessons[(index + 1) % len(lessons)]
                             if following.key != active:
-                                if not await adapter.enter_lesson(page, following):
-                                    return False
+                                old_video = await video.element_handle()
+                                old_src = await video.evaluate('v => v.currentSrc')
+                                try:
+                                    if not await adapter.enter_lesson(page, following):
+                                        if adapter._manual_lesson_key:
+                                            continue
+                                        count = switch_attempts.get(following.key, 0) + 1
+                                        switch_attempts[following.key] = count
+                                        if count < 2:
+                                            logger.warn(f"每日学习 [{self.title}]：切换《{following.title}》尚未确认，重新读取目录后重试一次。")
+                                            continue
+                                        return False
+                                    # 目录先高亮，媒体稍后才替换；不能把旧视频的 ended 当作新节也结束。
+                                    await page.wait_for_function("""([old, src]) => {
+                                        const v = document.querySelector('video');
+                                        return v && v.readyState >= 2
+                                            && (v !== old || v.currentSrc !== src || !v.ended);
+                                    }""", arg=[old_video, old_src], polling=100, timeout=15000)
+                                    switch_attempts.clear()
+                                finally:
+                                    if old_video is not None:
+                                        await old_video.dispose()
+                                continue
                         # 正常重播按钮会从结尾重新开始，不能通过修改 currentTime 伪造学习。
                         if await video.evaluate("v => v.ended", timeout=5000):
-                            await player_pointer(page, page.locator(".vjs-play-control").first)
+                            button = page.locator('#playButton')
+                            if not await button.count():
+                                button = page.locator('.vjs-play-control').first
+                            await player_pointer(page, button)
                 seconds = self.watched()
                 if time.monotonic() - last_log >= 60:
                     logger.info(f"每日学习 [{self.title}]：实际播放进度 {seconds/60:.1f}/{self.minutes} 分钟，"

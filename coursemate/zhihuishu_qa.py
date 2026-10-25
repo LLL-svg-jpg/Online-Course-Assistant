@@ -81,7 +81,7 @@ async def own_posts(page, answers=False):
 
 
 async def dismiss_welcome(page):
-    notice = page.locator(".dialog:visible").filter(has_text="请查看问答注意事项及相关规则")
+    notice = page.locator(".dialog-qaGuide:visible, .dialog:visible").filter(has_text="请查看问答注意事项及相关规则")
     button = notice.get_by_text("下次再说", exact=True)
     if await notice.count() == 1 and await button.count() == 1:
         await button.click(timeout=3000)
