@@ -42,21 +42,21 @@ def slider_offset(background: bytes, piece: bytes) -> tuple[float, int]:
     scores = cv2.matchTemplate(bg, target, cv2.TM_CCOEFF_NORMED, mask=inner_mask)
     scores[~np.isfinite(scores)] = -1
     _, confidence, _, position = cv2.minMaxLoc(scores)
-    if confidence < 0.6:
-        # 平色拼图没有足够纹理，改用轮廓；相似缺口并存时拒绝猜测。
-        x, y, width, height = cv2.boundingRect(mask)
-        outline = cv2.Canny(mask, 50, 150)[y:y + height, x:x + width]
-        edges = cv2.Canny(cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY), 30, 80)[y:y + height]
-        outline = cv2.GaussianBlur(outline, (3, 3), 0)
-        edges = cv2.GaussianBlur(edges, (3, 3), 0)
-        shape_scores = cv2.matchTemplate(edges, outline, cv2.TM_CCOEFF_NORMED)
-        _, confidence, _, shape_position = cv2.minMaxLoc(shape_scores)
-        rivals = shape_scores.copy()
-        exclusion = max(5, width // 3)
-        rivals[:, max(0, shape_position[0] - exclusion):shape_position[0] + exclusion + 1] = -1
-        if confidence < 0.55 or confidence - float(rivals.max()) < 0.12:
-            raise ValueError("滑块轮廓匹配不可靠或存在多个候选")
+    # 缺口会遮住原纹理；相似背景也可能超过纹理阈值，优先核对唯一的缺口轮廓。
+    x, y, width, height = cv2.boundingRect(mask)
+    outline = cv2.Canny(mask, 50, 150)[y:y + height, x:x + width]
+    edges = cv2.Canny(cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY), 30, 80)[y:y + height]
+    outline = cv2.GaussianBlur(outline, (3, 3), 0)
+    edges = cv2.GaussianBlur(edges, (3, 3), 0)
+    shape_scores = cv2.matchTemplate(edges, outline, cv2.TM_CCOEFF_NORMED)
+    _, shape_confidence, _, shape_position = cv2.minMaxLoc(shape_scores)
+    rivals = shape_scores.copy()
+    exclusion = max(5, width // 3)
+    rivals[:, max(0, shape_position[0] - exclusion):shape_position[0] + exclusion + 1] = -1
+    if shape_confidence >= 0.55 and shape_confidence - float(rivals.max()) >= 0.12:
         position = shape_position[0] - x, 0
+    elif confidence < 0.6:
+        raise ValueError("滑块轮廓匹配不可靠或存在多个候选")
     if not 0 < position[0] <= bg.shape[1] - target.shape[1]:
         raise ValueError("滑块识别结果不可靠")
     return float(position[0]), int(bg.shape[1])

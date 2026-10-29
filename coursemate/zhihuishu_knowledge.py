@@ -39,26 +39,38 @@ class KnowledgeFeedback:
         keys = [opt.key for opt in question.options if normalize(opt.text) in texts]
         return keys if texts and len(keys) == len(texts) else []
 
-    def rejected(self, question, keys):
-        return self.selection(question, keys) in self.items.get(self.identity(question), {}).get("wrong", [])
+    def correct_text(self, question):
+        return self.items.get(self.identity(question), {}).get("correct_text", "")
+
+    def rejected(self, question, keys, answer_text=""):
+        item = self.items.get(self.identity(question), {})
+        return (answer_text in item.get("wrong_text", []) if answer_text
+                else self.selection(question, keys) in item.get("wrong", []))
 
     def hint(self, question):
-        wrong = self.items.get(self.identity(question), {}).get("wrong", [])
-        return "\n".join("已被网站判错的完整选项组合：" + "；".join(texts) for texts in wrong)
+        item = self.items.get(self.identity(question), {})
+        lines = ["已被网站判错的完整选项组合：" + "；".join(texts) for texts in item.get("wrong", [])]
+        lines.extend("已被网站判错的填空答案：" + text for text in item.get("wrong_text", []))
+        if item.get("analysis"):
+            lines.append("网站上次的选项与解析（选项顺序可能与当前不同）：\n" + item["analysis"])
+        return "\n".join(lines)
 
-    def record(self, question, correct):
-        choice = self.selection(question, question.selected_keys)
+    def record(self, question, correct, analysis="", answer_text=""):
+        choice = answer_text or self.selection(question, question.selected_keys)
         if not choice:
             return
         item = self.items.setdefault(self.identity(question), {"wrong": []})
+        right_key, wrong_key = ("correct_text", "wrong_text") if answer_text else ("correct", "wrong")
         if correct:
-            item["correct"] = choice
-            item["wrong"] = [old for old in item["wrong"] if old != choice]
+            item[right_key] = choice
+            item[wrong_key] = [old for old in item.get(wrong_key, []) if old != choice]
         else:
-            if choice not in item["wrong"]:
-                item["wrong"].append(choice)
-            if item.get("correct") == choice:
-                item.pop("correct")
+            if choice not in item.setdefault(wrong_key, []):
+                item[wrong_key].append(choice)
+            if item.get(right_key) == choice:
+                item.pop(right_key)
+            if analysis.strip():
+                item["analysis"] = "\n".join(str(option) for option in question.options) + "\n答案解析：" + analysis.strip()
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -107,6 +119,8 @@ async def read_question(row, index: int) -> Question:
 
 
 async def solve_practice(page, provider, should_stop, feedback=None, label="", cache=None) -> bool:
+    from .platforms.zhihuishu import dismiss_mooc_reminder
+
     prefix = f"知识点练习 [{label}]" if label else "知识点练习"
     if not is_knowledge_url(page.url) or provider is None or should_stop():
         return False
@@ -119,6 +133,7 @@ async def solve_practice(page, provider, should_stop, feedback=None, label="", c
     for index in range(total):
         if should_stop() or not is_knowledge_url(page.url):
             return False
+        await dismiss_mooc_reminder(page)
         # 题号卡可回到漏题，之后仍通过网站的“下一题”逐题推进。
         row = rows.nth(index)
         if not await row.is_visible():
@@ -159,6 +174,7 @@ async def solve_practice(page, provider, should_stop, feedback=None, label="", c
             return False
         if (await read_question(row, index)).fingerprint != question.fingerprint:
             return False
+        await dismiss_mooc_reminder(page)
         labels = row.locator("label.el-radio, label.el-checkbox")
         for i, option in enumerate(question.options):
             if should_stop():
@@ -183,6 +199,7 @@ async def solve_practice(page, provider, should_stop, feedback=None, label="", c
             return False
     if should_stop():
         return False
+    await dismiss_mooc_reminder(page)
     try:
         async with page.expect_response(
             lambda r: r.url.split("?", 1)[0] == SUBMIT_API and r.request.method == "POST",
@@ -203,12 +220,16 @@ async def solve_practice(page, provider, should_stop, feedback=None, label="", c
 
 
 async def read_review(page, feedback, should_stop, cache=None) -> bool:
+    from .platforms.zhihuishu import dismiss_mooc_reminder
+
+    await dismiss_mooc_reminder(page)
     await page.locator(".line1-count-link").click(timeout=5000)
     await page.wait_for_url("**/examAnalysis?**", timeout=15000)
     if urlsplit(page.url).hostname != "wisdom-mooc.zhihuishu.com":
         return False
     rows = page.locator(".exam-preview .question-item")
     await rows.first.wait_for(state="visible", timeout=15000)
+    await dismiss_mooc_reminder(page)
     for index in range(await rows.count()):
         if should_stop():
             return False
@@ -217,7 +238,9 @@ async def read_review(page, feedback, should_stop, cache=None) -> bool:
         verdict = row.locator(".question-result")
         text = await verdict.inner_text()
         if "回答错误" in text:
-            feedback.record(question, False)
+            analysis = row.locator('.jie-xi .html-v-analysis')
+            explanation = await analysis.inner_text() if await analysis.count() == 1 else ""
+            feedback.record(question, False, explanation)
         elif "回答正确" in text:
             feedback.record(question, True)
             if cache is not None:
@@ -232,6 +255,8 @@ async def read_review(page, feedback, should_stop, cache=None) -> bool:
 
 
 async def retry_practice(page, provider, should_stop, feedback, label, cache=None) -> bool:
+    from .platforms.zhihuishu import dismiss_mooc_reminder
+
     for attempt in range(1, 4):
         current = f"{label}／第 {attempt}/3 次"
         if not await solve_practice(page, provider, should_stop, feedback, current, cache):
@@ -272,6 +297,7 @@ async def retry_practice(page, provider, should_stop, feedback, label, cache=Non
             return True
         if should_stop():
             return False
+        await dismiss_mooc_reminder(page)
         await page.locator(".exam-preview .header .submit").click(timeout=5000)
         await page.wait_for_url(is_knowledge_url, timeout=15000)
     return False

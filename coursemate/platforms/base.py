@@ -190,4 +190,4 @@ def resolve(url: str) -> PlatformAdapter | None:
 
 
 def supported_platforms() -> list[str]:
-    return [cls.name for cls in _REGISTRY]
+    return list(dict.fromkeys(cls.name for cls in _REGISTRY))

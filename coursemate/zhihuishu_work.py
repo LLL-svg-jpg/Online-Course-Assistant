@@ -66,7 +66,12 @@ async def read_homework_result(page: Page) -> bool:
     score = page.locator(".examInfo.first-info li").filter(has=page.locator("label")).first
     total = page.locator(".examInfo li").filter(
         has=page.locator("label", has_text=re.compile(r"^总分数$"))).first
+    fields = []
     try:
+        fields = await page.locator('.examInfo li').evaluate_all("""nodes => nodes.map(n => ({
+            label: n.querySelector('label')?.textContent.trim() || '',
+            value: n.querySelector('span')?.textContent.trim().slice(0, 60) || ''
+        })).filter(n => /^(得\\s*分|总分)/.test(n.label)).slice(0, 4)""")
         await page.wait_for_function(r"""() => {
             const info = document.querySelector('.examInfo.first-info li');
             const total = [...document.querySelectorAll('.examInfo li')]
@@ -78,8 +83,10 @@ async def read_homework_result(page: Page) -> bool:
         value, maximum = float(await score.locator("span").inner_text()), float(await total.locator("span").inner_text())
         if not 0 <= value <= maximum or maximum <= 0:
             return False
-    except Exception:
+    except Exception as exc:
         logger.warn("平时测试结果页的实际得分/总分未就绪，未记为完成，保留页面。")
+        logger.debug("平时测试结果初次读取的成绩字段：" + json.dumps(fields, ensure_ascii=False)
+                     + "；读取失败原因：" + Logger.summarize(exc))
         return False
     logger.info(f"本章平时测试已提交，结果页得分 {value:g}/{maximum:g}，无需重复作答，继续后续小节。")
     return True

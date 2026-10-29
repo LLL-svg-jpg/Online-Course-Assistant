@@ -36,6 +36,8 @@ from .workers import (
 )
 from .zhihuishu_work import is_homework_url, is_work_list_url, is_work_url, study_tests, study_work
 from .zhihuishu_knowledge import is_knowledge_url
+from .zhihuishu_assessment import assessment_kind, run_assessment, run_mastery_panel
+from .course_work import work_kind, run_work
 from .verification import has_verification, wait_verification
 
 logger = Logger()
@@ -205,6 +207,7 @@ async def study_course(
     should_stop=_noop_stop,
 ) -> bool:
     """学习一门课程。返回是否已完成本轮任务。"""
+    adapter._assessment_config = config
     title = await adapter.open_course(page, url)
     logger.info(f"当前课程：《{title}》", shift=True)
     confirm_progress = bool(getattr(adapter, "confirm_catalog_progress", False))
@@ -341,7 +344,13 @@ async def study_course(
             continue
 
         logger.info(f"[{index + 1}/{len(lessons)}] {lesson.title}", shift=True)
-        reason = await study_lesson(page, adapter, lesson, clock, config, should_stop)
+        if lesson.kind == "knowledge":
+            reason = await adapter.study_unit(page, lesson, clock, config, provider, cache, should_stop)
+            if reason == "unconfirmed":
+                logger.warn("知识点必要资源或测评尚未确认，保留当前页面，未将课程记为处理完成。", shift=True)
+                return False
+        else:
+            reason = await study_lesson(page, adapter, lesson, clock, config, should_stop)
         print()  # 结束 progress 的原地刷新行
         if should_stop():
             raise StopRequested
@@ -549,6 +558,29 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                     continue
                 # 账号填充、协议勾选及可能出现的人工安全验证完成后再开始计时。
                 clock.reset()
+                if work_kind(url):
+                    await page.goto(url,wait_until='domcontentloaded',timeout=45000)
+                    processed=await watch_address(run_work(page,config,provider,cache if config.answer_cache else None,should_stop),None,should_stop)
+                    studied_any=studied_any or processed
+                    completed=completed and processed
+                    retain_failure_page=True
+                    retained_contexts.add(context)
+                    page=None
+                    continue
+                kind = assessment_kind(url)
+                if kind:
+                    await page.goto(url, wait_until='domcontentloaded', timeout=45000)
+                    handler = run_mastery_panel if kind == 'panel' else run_assessment
+                    if not await watch_address(handler(
+                        page, config, provider, cache if config.answer_cache else None, should_stop
+                    ), None, should_stop):
+                        completed = False
+                    else:
+                        studied_any = True
+                    retain_failure_page = True
+                    retained_contexts.add(context)
+                    page = None
+                    continue
                 if is_work_url(url) or is_work_list_url(url):
                     if not config.answer_enabled:
                         logger.warn("AI 答题未启用，智慧树测试/考试不自动处理。")
@@ -660,6 +692,8 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                         if not verification_skipped and any(
                             tab is not page and (is_homework_url(tab.url) or is_work_list_url(tab.url)
                                                  or is_knowledge_url(tab.url)
+                                                 or assessment_kind(tab.url)
+                                                 or work_kind(tab.url)
                                                  or (course_plan is not None and
                                                      urlparse(tab.url).hostname == "qah5.zhihuishu.com"))
                             for tab in context.pages

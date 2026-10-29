@@ -22,6 +22,7 @@ class IcveAdapter(PlatformAdapter):
     index_url = "https://zjy2.icve.com.cn/study/coursePreview/spoccourseIndex"
 
     def __init__(self) -> None:
+        self.ui_playback = True
         self._paths: dict[str, tuple[int, int, int]] = {}
         self._known_keys: set[str] = set()
         self._known_finished_keys: set[str] = set()
@@ -30,6 +31,8 @@ class IcveAdapter(PlatformAdapter):
 
     @classmethod
     def match(cls, url: str) -> bool:
+        from .icve_extended import mode_for
+        if mode_for(url):return False
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
         return host == "zjy2.icve.com.cn" or (
@@ -110,6 +113,9 @@ class IcveAdapter(PlatformAdapter):
             await asyncio.sleep(2)
 
     async def open_course(self, page: Page, url: str) -> str:
+        if urlparse(url).path.startswith('/study/v2/'):
+            logger.warn('该v2页面尚未核实正常控件，请使用旧学习空间的具体课程目录链接。')
+            return '打开失败'
         class_id = parse_qs(urlparse(url).query).get("classId", [""])[0]
         self._start_id = parse_qs(urlparse(url).query).get("id", [""])[0]
         if not class_id:
@@ -153,7 +159,7 @@ class IcveAdapter(PlatformAdapter):
         await page.wait_for_selector(".listItem", timeout=20000)
 
     async def _catalog_items(self, page: Page) -> list[dict]:
-        return await page.evaluate("""() => {
+        data = await page.evaluate("""() => {
             const root = document.querySelector('.listItem');
             const list = root?.parentElement?.parentElement?.parentElement?.__vue__?.list || [];
             return list.flatMap((section, i) => (section.children || []).flatMap((group, j) =>
@@ -162,6 +168,19 @@ class IcveAdapter(PlatformAdapter):
                     speed: Number(item.speed || 0), path: [i, j, k]
                 }))));
         }""")
+        aliases={'mp3':'audio','wav':'audio','mp4':'video','doc':'pdf','docx':'pdf','office':'pdf',
+                 'pptx':'ppt','xls':'pdf','xlsx':'pdf','txt':'pdf'}
+        for item in data:item['type']=aliases.get(item['type'],item['type'])
+        return data
+
+    async def ensure_playing(self,page):
+        from ..learning_resources import play_media
+        if await self.detect_captcha(page):return False
+        return await play_media(page)
+
+    async def tune_playback(self,page,speed,mute):
+        from ..learning_resources import tune_media
+        await tune_media(page,speed,mute)
 
     async def _expand_catalog(self, page: Page, focus_paths=()) -> None:
         """展开目录；缺项重试时优先展开其上次所在的章节。"""
@@ -230,7 +249,7 @@ class IcveAdapter(PlatformAdapter):
         await page.goto(self.index_url, wait_until="domcontentloaded")
 
     async def list_lessons(self, page: Page) -> list[Lesson]:
-        supported = ("video", "ppt", "pdf")
+        supported = ("video", "audio", "ppt", "pdf")
         focus_paths = ()
         observe_all = not self._known_keys
         expected_keys = self._known_keys - self._known_finished_keys
@@ -314,16 +333,16 @@ class IcveAdapter(PlatformAdapter):
             except Exception:
                 return False
         try:
-            await page.wait_for_selector("video", timeout=15000)
+            await page.wait_for_selector("video,audio", timeout=15000)
         except Exception:
             return False
         await self._dismiss_resume(page)
         try:
             await page.wait_for_function(
-                "() => (document.querySelector('video')?.readyState || 0) >= 2",
+                "() => (document.querySelector('video,audio')?.readyState || 0) >= 2",
                 timeout=30000,
             )
-            if await page.locator("video").evaluate("v => v.paused"):
+            if await page.locator("video,audio").first.evaluate("v => v.paused"):
                 await page.locator(".prism-play-btn").click(timeout=5000)
         except Exception as exc:
             logger.warn(f"智慧职教播放器未能自动启动：{Logger.summarize(exc)}")
@@ -357,6 +376,7 @@ class IcveAdapter(PlatformAdapter):
                         f"button:has({arrow}), [role='button']:has({arrow}), a:has({arrow})"
                     ),
                     scope.locator(arrow).locator("xpath=.."),
+                    scope.locator('button.next' if name=='下一页' else 'button.prev'),
                 )
                 for candidate in candidates:
                     if not await candidate.count() or not await candidate.first.is_visible():
@@ -435,14 +455,14 @@ class IcveAdapter(PlatformAdapter):
 
     async def get_progress(self, page: Page) -> str:
         return await page.evaluate("""() => {
-            const v = document.querySelector('video');
+            const v = document.querySelector('video,audio');
             return v && Number.isFinite(v.duration) && v.duration > 0
                 ? `${Math.floor(v.currentTime / v.duration * 100)}%` : '';
         }""")
 
     async def lesson_finished(self, page: Page, lesson: Lesson) -> bool:
         await self._dismiss_resume(page)
-        return await page.evaluate("() => !!document.querySelector('video')?.ended")
+        return await page.evaluate("() => !!document.querySelector('video,audio')?.ended")
 
     async def active_lesson_key(self, page: Page) -> str:
         return parse_qs(urlparse(page.url).query).get("id", [self._start_id])[0]

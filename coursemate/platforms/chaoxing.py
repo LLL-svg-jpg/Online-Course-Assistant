@@ -30,10 +30,12 @@ class ChaoxingAdapter(PlatformAdapter):
     name = "超星学习通"
     login_url = "https://passport2.chaoxing.com/login"
     video_in_iframe = True
+    confirm_catalog_progress = True
 
     CATALOG_SEL = ".posCatalog_select"
     CATALOG_NAME_SEL = ".posCatalog_name"
     HOME_CATALOG_SEL = '.chapter_item[id^="cur"]'
+    NEW_CATALOG_SEL = '.catalog_points .catalog_name,.chapter_item[data-knowledgeid],.catalog-item[data-knowledgeid],a[href*="studentstudy"][href*="knowledgeid"],a[href*="studentstudy"][href*="knowledgeId"]'
     COMPLETED_SEL = ".icon_Completed, .icon_yiwanc"
     # 识别可见的验证控件；本地处理与等待时限由通用验证协程控制。
     CAPTCHA_SELECTORS = (
@@ -46,12 +48,42 @@ class ChaoxingAdapter(PlatformAdapter):
         'img[id*="captcha" i]', 'img[id*="verify" i]',
     )
     # 视频内弹题
-    QUIZ_TITLE_SEL = ".ans-videoquiz-title, .videoquiz-title"
+    QUIZ_TITLE_SEL = ".ans-videoquiz-title, .ans-videoquiz-tit, .ans-videoquiz-question, .videoquiz-title"
     QUIZ_OPTION_SEL = ".ans-videoquiz-opt, .videoquiz-opt"
-    QUIZ_SUBMIT_SEL = ".ans-videoquiz-submit, .videoquiz-submit"
+    QUIZ_SUBMIT_SEL = "#videoquiz-submit, .ans-videoquiz-submit, .videoquiz-submit"
     CHAPTER_TEST_SEL = '.TiMu input[name^="answertype"], .Zy_TItle'
     CHAPTER_TAB_SEL = '#prev_tab li[title="章节测验"]'
     CHAPTER_QUESTION_SEL = ".TiMu.newTiMu"
+
+    def __init__(self):
+        self._resource_frame = None
+        self._resource_box = None
+        self.ui_playback = True
+        self._reading = False
+        self._read_done = False
+        self._read_title = ''
+
+    async def study_unit(self,page,lesson,clock,config,provider,cache,should_stop):
+        from ..chaoxing_tasks import read_course,study_chapter
+        if self._reading:return await read_course(self,page,clock,config,should_stop)
+        return await study_chapter(self,page,lesson,clock,config,provider,cache,should_stop)
+
+    async def chapter_completed(self,page,lesson):
+        return any(item.key==lesson.key and item.finished for item in await self.list_lessons(page))
+
+    async def confirm_lesson_completion(self,page,lesson):
+        return await self.chapter_completed(page,lesson)
+
+    async def ensure_playing(self,page):
+        from ..learning_resources import play_media
+        if self._resource_frame is None or await self.detect_question(page) or await self.detect_captcha(page):
+            return False
+        return await play_media(self._resource_frame)
+
+    async def tune_playback(self,page,speed,mute):
+        from ..learning_resources import tune_media
+        if self._resource_frame is not None:
+            await tune_media(self._resource_frame,speed,mute)
 
     @classmethod
     def match(cls, url: str) -> bool:
@@ -61,6 +93,8 @@ class ChaoxingAdapter(PlatformAdapter):
 
     async def video_frame(self, page: Page) -> Page | Frame:
         """递归找出承载 <video> 的 frame。找不到就退回主页面。"""
+        if self._resource_frame is not None:
+            return self._resource_frame
         for frame in page.frames:
             try:
                 if await frame.query_selector("video"):
@@ -80,6 +114,18 @@ class ChaoxingAdapter(PlatformAdapter):
             except Exception:
                 continue
         return None
+
+    async def _quiz_options(self,frame):
+        labels=frame.locator('.ans-videoquiz-opt label')
+        return labels if await labels.count() else frame.locator(self.QUIZ_OPTION_SEL)
+
+    async def clear_selection(self,page,question):
+        if question.qtype!='multiple':return
+        frame=await self._quiz_frame(page)
+        if frame is not None:
+            for node in await (await self._quiz_options(frame)).all():
+                box=node.locator('input[type="checkbox"]')
+                if await box.count()==1 and await box.is_checked():await node.click(timeout=3000)
 
     async def _chapter_test_visible(self, page: Page) -> bool:
         """当前任务点是否是章节测试，而不是视频内弹题。"""
@@ -208,18 +254,31 @@ class ChaoxingAdapter(PlatformAdapter):
                 return
 
     async def open_course(self, page: Page, url: str) -> str:
+        from ..chaoxing_tasks import reading_url
+        self._reading=reading_url(url);self._read_done=False
+        self.confirm_catalog_progress=not self._reading
         await page.goto(url, wait_until="commit")
         await page.wait_for_timeout(2000)
+        if urlparse(page.url).path.rstrip('/')=='/mycourse/stu':
+            chapter=page.locator('a[title="章节"][data-url*="/mycourse/studentcourse"]')
+            if await chapter.count()==1:await chapter.click(timeout=5000)
         for sel in (".course-title", ".courseName", "h1.title"):
             try:
                 node = await page.query_selector(sel)
                 if node:
                     text = (await node.text_content() or "").strip()
                     if text:
+                        self._read_title=text
                         return text
             except Exception:
                 continue
-        return (await page.title() or "未知课程").strip()
+        title=(await page.title() or "未知课程").strip()
+        if self._reading:
+            if title in ('未知课程','学习通','超星学习通','超星',''):
+                logger.warn('已识别积分阅读入口，但未取得实际标题，请打开具体阅读课程。')
+                return '打开失败'
+            self._read_title=title
+        return title
 
     async def prepare_page(self, page: Page) -> None:
         """关掉学习提示弹窗。超星进课时常弹"学习任务"提示挡住播放器。"""
@@ -234,15 +293,19 @@ class ChaoxingAdapter(PlatformAdapter):
                 pass
 
     async def list_lessons(self, page: Page) -> list[Lesson]:
+        if self._reading:
+            return [Lesson(self._read_title,None,self._read_done,page.url,'knowledge')]
         handles = None
         homepage = False
+        modern = False
         for _ in range(60):
             for frame in getattr(page, "frames", [page]):
-                for selector in (self.CATALOG_SEL, self.HOME_CATALOG_SEL):
+                for selector in (self.CATALOG_SEL, self.HOME_CATALOG_SEL,self.NEW_CATALOG_SEL):
                     found = frame.locator(selector)
                     if await found.count():
                         handles = found
                         homepage = selector == self.HOME_CATALOG_SEL
+                        modern = selector == self.NEW_CATALOG_SEL
                         break
                 if handles is not None:
                     break
@@ -252,11 +315,21 @@ class ChaoxingAdapter(PlatformAdapter):
         if handles is None:
             raise RuntimeError("30 秒内未找到学习通课程首页或播放页的章节目录。")
         lessons: list[Lesson] = []
+        seen=set()
         for index in range(await handles.count()):
             # Locator 会在每次操作时重新解析 DOM。学习通播完一节会重绘目录，
             # 若保存 ElementHandle，第二节开始就可能因节点失效而全部点击失败。
             handle = handles.nth(index)
             try:
+                if modern:
+                    key=await self._chapter_key(handle)
+                    title=(await handle.get_attribute('title') or await handle.inner_text()).strip()
+                    if not key or key in seen or not title:continue
+                    seen.add(key)
+                    box=handle.locator('xpath=ancestor-or-self::*[contains(@class,"chapter_item") or contains(@class,"catalog-item") or contains(@class,"posCatalog") or self::li][1]')
+                    finished=bool(await box.locator('.icon_Completed,.icon_completed,.catalog-complete,.icon_yiwanc').count()) if await box.count() else False
+                    lessons.append(Lesson(title,handle,finished,key,'knowledge'))
+                    continue
                 item_id = await handle.get_attribute("id") or ""
                 item_class = await handle.get_attribute("class") or ""
                 # firstLayer / 无 cur 的项只是“第1章”这类目录标题，不是视频。
@@ -271,11 +344,12 @@ class ChaoxingAdapter(PlatformAdapter):
                 finished = await handle.locator(self.COMPLETED_SEL).count() > 0
                 pending = handle.locator(".knowledgeJobCount" if homepage else ".jobUnfinishCount").first
                 if await pending.count():
-                    value = (await pending.get_attribute("value") or "").strip()
+                    value = str(await pending.evaluate("n=>n.value ?? n.getAttribute('value')") or '').strip()
                     finished = value == "0"
                 lessons.append(Lesson(
                     title=title or "未命名章节", handle=handle,
                     finished=finished, key=item_id,
+                    kind='knowledge',
                 ))
             except Exception:
                 continue
@@ -322,11 +396,23 @@ class ChaoxingAdapter(PlatformAdapter):
         return False
 
     async def active_lesson_key(self, page: Page) -> str:
+        if self._reading:return page.url
         try:
             node = page.locator(f"{self.CATALOG_SEL}.posCatalog_active").first
-            return (await node.get_attribute("id") or "") if await node.count() else ""
+            if await node.count():return await node.get_attribute('id') or ''
+            for frame in page.frames:
+                for item in await frame.locator(self.NEW_CATALOG_SEL).all():
+                    if await item.evaluate("n=>!!n.closest('.posCatalog_active,.active')"):
+                        return await self._chapter_key(item)
+            return ''
         except Exception:
             return ""
+
+    async def _chapter_key(self,node):
+        from urllib.parse import parse_qs
+        return await node.evaluate("n=>n.dataset.knowledgeid||n.closest('[data-knowledgeid]')?.dataset.knowledgeid||n.closest('[id^=cur]')?.id||n.closest('[id^=knowledge]')?.id||''") or next(iter(
+            parse_qs(urlparse(await node.get_attribute('href') or '').query).get('knowledgeid',[]) or
+            parse_qs(urlparse(await node.get_attribute('href') or '').query).get('knowledgeId',[])), '')
 
     async def detect_chapter_test(self, page: Page) -> bool:
         return await self._chapter_test_frame(page) is not None
@@ -379,6 +465,8 @@ class ChaoxingAdapter(PlatformAdapter):
             return False
 
     async def video_task_completed(self, page: Page) -> bool:
+        if self._resource_box is not None:
+            return await self._resource_box.evaluate("n=>n.classList.contains('ans-job-finished')")
         for frame in getattr(page, "frames", []):
             try:
                 if await frame.locator(".ans-attach-ct.ans-job-finished").first.is_visible():
@@ -408,7 +496,7 @@ class ChaoxingAdapter(PlatformAdapter):
             if not stem:
                 return []
             options: list[Option] = []
-            for i, node in enumerate(await frame.query_selector_all(self.QUIZ_OPTION_SEL)):
+            for i, node in enumerate(await (await self._quiz_options(frame)).all()):
                 text = " ".join((await node.text_content() or "").split()).strip()
                 if not text:
                     continue
@@ -419,7 +507,7 @@ class ChaoxingAdapter(PlatformAdapter):
                 options.append(Option(key=key, text=text))
             qtype = "judge" if len(options) == 2 and {o.text for o in options} <= {
                 "正确", "错误", "对", "错"
-            } else ("multiple" if "多选" in stem[:24] else "single")
+            } else ("multiple" if "多选" in stem[:24] or await frame.locator('.ans-videoquiz-opt input[type="checkbox"]').count() else "single")
             return [Question(stem=stem, options=options, qtype=qtype)]
         except Exception as exc:
             logger.debug(f"提取超星弹题失败：{Logger.summarize(exc)}")
@@ -564,7 +652,7 @@ class ChaoxingAdapter(PlatformAdapter):
         wanted = {k.upper() for k in keys}
         clicked = 0
         try:
-            nodes = await frame.query_selector_all(self.QUIZ_OPTION_SEL)
+            nodes = await (await self._quiz_options(frame)).all()
         except Exception:
             return False
         for i, node in enumerate(nodes):
@@ -590,7 +678,7 @@ class ChaoxingAdapter(PlatformAdapter):
             try:
                 async def submitted() -> bool:
                     active = page.locator(f"{self.CATALOG_SEL}.posCatalog_active .jobUnfinishCount").first
-                    if await active.count() and await active.get_attribute("value") == "0":
+                    if await active.count() and await active.evaluate("n=>n.value ?? n.getAttribute('value')") == "0":
                         return True
                     current = await self._chapter_test_frame(page)
                     return current is not None and bool(await current.locator(

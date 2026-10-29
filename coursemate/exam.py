@@ -12,6 +12,7 @@ from .answer.ai import match_option
 from .answer.base import AnswerProvider, AnswerResult, Option, Question
 from .answer.cache import AnswerCache
 from .logger import Logger
+from .course_work import LAYOUTS,control_values,fill_work_question,read_work_question,text_controls
 
 logger = Logger()
 QUESTION_SEL = ".questionLi:visible"
@@ -65,6 +66,11 @@ async def extract_exam_questions(page: Page, capture_image: bool = True) -> list
         stem = " ".join((await title.inner_text()).split())
         type_field = row.locator('input[name^="type"]').first
         raw_type = await type_field.get_attribute("value") if await type_field.count() else ""
+        if raw_type in {'2','4','5','6','7','8','9','10','11','17'}:
+            question=await read_work_question(row,LAYOUTS[0],index,capture=capture_image)
+            question.context='exam'
+            questions.append(question)
+            continue
         qtype = {"0": "single", "1": "multiple", "3": "judge"}.get(raw_type or "", "unknown")
         options: list[Option] = []
         selected: list[str] = []
@@ -148,6 +154,19 @@ async def _answer_visible(page: Page, questions: list[Question], provider: Answe
             logger.info(f"考试本轮第 {number} 题已有答案，保留不覆盖。")
             continue
         if not question.is_choice:
+            if question.qtype=='fill':
+                row=page.locator(QUESTION_SEL).nth(question.index)
+                values=await control_values(await text_controls(row))
+                if values and all(values):
+                    answered+=1
+                    logger.info(f'考试本轮第 {number} 题已有文字答案，保留不覆盖。')
+                    continue
+                result=cache.get(question) if use_cache else None
+                if result is None and provider:result=await provider.solve(question)
+                if isinstance(result,AnswerResult) and not result.empty and await fill_work_question(row,LAYOUTS[0],question,result):
+                    answered+=1
+                    logger.info(f'考试本轮第 {number} 题已通过正常编辑器填写。')
+                continue
             logger.warn(f"{question.describe()} 暂不支持自动填写，请人工处理。")
             continue
         result = cache.get(question) if use_cache else None
@@ -203,7 +222,8 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
             if count == 1 and answered:
                 await asyncio.sleep(0.8)
                 final_state = await extract_exam_questions(page, capture_image=False)
-                if not final_state or not final_state[0].selected_keys:
+                text_ready=bool(final_state and final_state[0].qtype=='fill' and all(await control_values(await text_controls(page.locator(QUESTION_SEL).first))))
+                if not final_state or not (final_state[0].selected_keys or text_ready):
                     logger.warn(f"考试本轮第 {total_seen} 题页面选项未保持选中，请人工补答。")
                     all_answered = False
                 else:

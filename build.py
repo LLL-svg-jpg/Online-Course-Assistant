@@ -153,6 +153,15 @@ def build(
     """
     dist_path = _output_subdir(dist_path, DIST, "--distpath")
     work_path = _output_subdir(work_path, BUILD, "--workpath")
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    print("正在检查登录停止、人工等待暂停和续播...")
+    for name in ("test_login_stop.py", "test_manual_pause_regression.py", "test_playback_resume.py",
+                 "test_zhihuishu_collapsed_review.py"):
+        result = subprocess.run([sys.executable, str(ROOT / "tests" / name)], cwd=ROOT, env=env)
+        if result.returncode:
+            print(f"{name} 失败，停止构建。")
+            return result.returncode
     _new_output_dir(dist_path, "--distpath")
     _new_output_dir(work_path, "--workpath")
 
@@ -226,8 +235,6 @@ def build(
     if exe.exists():
         size = exe.stat().st_size / 1024 / 1024
         if sys.platform == "win32" and not onefile:
-            env = os.environ.copy()
-            env["PYTHONUTF8"] = "1"
             print("正在运行首次启动相关代码回归测试...")
             for name in ("test_gui_layout.py", "test_first_launch_visual.py"):
                 result = subprocess.run(

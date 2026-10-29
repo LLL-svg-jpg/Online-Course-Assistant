@@ -116,18 +116,19 @@ async def stop_completed_playback(frame: Page | Frame) -> None:
 async def hold_playback_for_manual_check(
     page: Page, adapter: PlatformAdapter, holding: bool, reason: str = "captcha"
 ) -> None:
-    """人工处理验证码或弹题时暂停视频，避免续播守卫把它重新拉起。"""
+    """人工处理验证码或弹题时暂停媒体，避免续播守卫把它重新拉起。"""
     try:
         frame = await adapter.video_frame(page)
         await frame.evaluate(
             """([holding, reason]) => {
-                const v = document.querySelector('video');
-                if (!v) return false;
-                const reasons = v.__coursemateManualHoldReasons ||= new Set();
-                if (holding) reasons.add(reason); else reasons.delete(reason);
-                v.__coursemateManualHold = reasons.size > 0;
-                if (v.__coursemateManualHold && !v.paused) v.pause();
-                return true;
+                const media = document.querySelectorAll('video,audio');
+                for (const v of media) {
+                    const reasons = v.__coursemateManualHoldReasons ||= new Set();
+                    if (holding) reasons.add(reason); else reasons.delete(reason);
+                    v.__coursemateManualHold = reasons.size > 0;
+                    if (v.__coursemateManualHold && !v.paused) v.pause();
+                }
+                return media.length > 0;
             }""",
             [holding, reason],
         )
@@ -539,6 +540,10 @@ async def _handle_question_popup(
     cache: AnswerCache,
 ) -> None:
     if not config.answer_enabled:
+        return
+    popup_handler = getattr(adapter, "process_question_popup", None)
+    if popup_handler is not None:
+        await popup_handler(page, config, provider, cache)
         return
     if (getattr(adapter, "is_mooc", False)
             and await page.locator(".ai-class-exercise-dialog:visible, "

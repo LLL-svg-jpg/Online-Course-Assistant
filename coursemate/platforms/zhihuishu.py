@@ -43,12 +43,12 @@ async def _player_point(control):
         }""")
 
 
-async def player_pointer(page: Page, target, *, hover: bool = False, reveal=None) -> None:
+async def player_pointer(page: Page, target, *, hover: bool = False, reveal=None, container=None) -> None:
     """只对视口中实际命中的播放器控件发送浏览器输入，不穿透遮挡。"""
     point = await _player_point(target)
     if point is None:
         # 控制栏会自动收起，先原生唤出；不等待后台页面的逐帧稳定检查。
-        center = await _player_point(page.locator('#vjs_container'))
+        center = await _player_point(container if container is not None else page.locator('#vjs_container'))
         if center is not None:
             await page.mouse.move(center['x'], center['y'])
             if reveal is not None:
@@ -73,6 +73,27 @@ async def player_pointer(page: Page, target, *, hover: bool = False, reveal=None
         await page.mouse.move(point['x'], point['y'])
     else:
         await page.mouse.click(point['x'], point['y'])
+
+
+async def dismiss_mooc_reminder(page: Page) -> bool:
+    """课程、练习及解析页都会重新出现同一公众号提醒，只选“下次再说”。"""
+    if not hasattr(page, '_coursemate_notice_lock'):
+        page._coursemate_notice_lock = asyncio.Lock()
+    async with page._coursemate_notice_lock:
+        text = '系统检测到您还未绑定“智慧树共享课”公众号'
+        reminder = page.locator('.el-dialog:visible').filter(has_text=text)
+        later = reminder.get_by_text('下次再说', exact=True)
+        if await later.count() != 1:
+            return False
+        point = await _player_point(later)
+        if point is None:
+            return False
+        await page.mouse.click(point['x'], point['y'])
+        await reminder.wait_for(state='hidden', timeout=3000)
+        overlay = page.locator('.el-overlay').filter(has_text=text)
+        if await overlay.count() == 1:
+            await overlay.wait_for(state='hidden', timeout=3000)
+        return True
 
 
 @register
@@ -148,6 +169,7 @@ class ZhihuishuAdapter(PlatformAdapter):
         self.is_hike = False
         self.is_mooc = False
         self.is_shared = False
+        self.is_fusion = False
         self.confirm_catalog_progress = False
         self.ui_playback = False
         # 实际命中的章节选择器，供日志与后续复用
@@ -207,7 +229,17 @@ class ZhihuishuAdapter(PlatformAdapter):
 
     @classmethod
     def match(cls, url: str) -> bool:
+        from ..zhihuishu_assessment import assessment_kind
+
+        if assessment_kind(url):
+            return False
         host = (urlparse(url).hostname or "").lower()
+        if host in ("wisdomh5.zhihuishu.com", "smartcourse.zhihuishu.com",
+                    "smartcoursestudent.zhihuishu.com", "ai-smart-course-student-pro.zhihuishu.com",
+                    "studywisdomh5.zhihuishu.com", "studyplush5.zhihuishu.com", "studyvocation.zhihuishu.com"):
+            return False
+        if host == "fusioncourseh5.zhihuishu.com" and urlparse(url).path.rstrip("/").lower() == "/stustudy/aistudy":
+            return False
         return host == "zhihuishu.com" or host.endswith(".zhihuishu.com")
 
     # ---------- 刷课主线 ----------
@@ -288,8 +320,10 @@ class ZhihuishuAdapter(PlatformAdapter):
         self._knowledge_done.clear()
         self.is_hike = "hike.zhihuishu.com" in url
         parsed = urlparse(url)
-        self.is_shared = (parsed.hostname or "").lower() == "studyvideoh5.zhihuishu.com" \
-            and parsed.path.lower().startswith("/stustudy")
+        self.is_fusion = (parsed.hostname or "").lower() == "fusioncourseh5.zhihuishu.com" \
+            and parsed.path.rstrip("/").lower() == "/stustudy/index"
+        self.is_shared = self.is_fusion or ((parsed.hostname or "").lower() == "studyvideoh5.zhihuishu.com"
+                                           and parsed.path.lower().startswith("/stustudy"))
         self.is_mooc = (parsed.hostname or "").lower() == "wisdom-mooc.zhihuishu.com" \
             and parsed.path.rstrip("/").lower() == "/study/index"
         self.confirm_catalog_progress = self.is_shared or self.is_mooc
@@ -301,6 +335,38 @@ class ZhihuishuAdapter(PlatformAdapter):
             self.QUESTION_TITLE_SEL = "#playTopic-dialog .topic-title"
             self.QUESTION_LIST_SEL = "#playTopic-dialog .el-pager"
             self.OPTION_SEL = "#playTopic-dialog .topic-item"
+        self._fusion_title = asyncio.get_running_loop().create_future()
+
+        async def read_title(response):
+            parsed = urlparse(response.url)
+            if (parsed.hostname != "studyservice-api.zhihuishu.com"
+                    or parsed.path != "/gateway/t/v1/learning/queryCourse"):
+                return
+            name = ""
+            try:
+                result = await response.json()
+                data = result.get("data") if isinstance(result, dict) and result.get("code") == 0 else None
+                info = data.get("courseInfo") if isinstance(data, dict) else None
+                value = info.get("name") if isinstance(info, dict) else None
+                if isinstance(value, str):
+                    name = value.strip()
+            except (PlaywrightError, ValueError):
+                pass
+            if not course_title.done():
+                course_title.set_result(name)
+
+        course_title = self._fusion_title
+        if self.is_fusion:
+            page.on("response", read_title)
+        try:
+            return await self._open_course(page, url)
+        finally:
+            if self.is_fusion:
+                page.remove_listener("response", read_title)
+            if not course_title.done():
+                course_title.cancel()
+
+    async def _open_course(self, page: Page, url: str) -> str:
         response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         # 播放页是 SPA，DOM 就绪不等于内容渲染完
         await page.wait_for_timeout(3500)
@@ -315,6 +381,18 @@ class ZhihuishuAdapter(PlatformAdapter):
             return "未登录"
         if self.is_shared or self.is_mooc:
             self.course_url = page.url
+
+        if self.is_fusion:
+            try:
+                await page.wait_for_selector("ul.list li.video .catalogue_title", state="attached", timeout=15000)
+                title = await page.locator(".source-name, .course-name").evaluate_all(
+                    "nodes => nodes.map(n => n.textContent.trim()).find(Boolean) || ''")
+                if not title:
+                    title = await asyncio.wait_for(self._fusion_title, timeout=15)
+                if title:
+                    return title
+            except (PlaywrightError, asyncio.TimeoutError):
+                pass
 
         title_sel = ".course-name" if self.is_hike or self.is_mooc else ".source-name"
         try:
@@ -344,8 +422,7 @@ class ZhihuishuAdapter(PlatformAdapter):
         """关掉进入课程时的引导弹窗，否则会挡住播放器。"""
         if self.is_mooc:
             await self.handle_playback_notice(page)
-            if not hasattr(page, '_coursemate_notice_lock'):
-                page._coursemate_notice_lock = asyncio.Lock()
+            await dismiss_mooc_reminder(page)
             async with page._coursemate_notice_lock:
                 notice = page.locator(".el-overlay-dialog:not(.is-closing) .ai-notice-dialog:visible .btn") \
                     .filter(has_text=re.compile(r"^好的$"))
@@ -354,18 +431,17 @@ class ZhihuishuAdapter(PlatformAdapter):
                     await page.mouse.click(point['x'], point['y'])
                     await notice.wait_for(state="hidden", timeout=2000)
             return
-        if not self.is_shared:
-            try:
-                if await page.locator(".courseRemind.khfaPop:visible").count():
-                    warning = page.locator(".wxtsPop:visible .btn.primary").first
-                    if await warning.count() and await warning.is_visible():
-                        await warning.click(timeout=2000)
-                        await page.locator(".el-dialog__wrapper.wxtsPop:visible").first.wait_for(
-                            state="hidden", timeout=2000
-                        )
-            except Exception:
-                pass
-        selectors = ((".dialog-warn .talk-later-btn", ".dialog-warn .dialog-close",
+        try:
+            expired = page.locator(".wxtsPop:visible").filter(has_text="学习时间已经结束，不再计算进度分")
+            if await page.locator(".courseRemind.khfaPop:visible").count() or await expired.count():
+                warning = page.locator(".wxtsPop:visible .btn.primary").filter(has_text=re.compile(r"^我知道了$"))
+                if await warning.count() == 1:
+                    await warning.click(timeout=2000)
+                    await warning.wait_for(state="hidden", timeout=2000)
+        except PlaywrightError:
+            pass
+        selectors = ((".courseRemind.khfaPop:visible .el-icon-error",
+                      ".dialog-warn .talk-later-btn", ".dialog-warn .dialog-close",
                       ".dialog .dialog-read .iconguanbi")
                      if self.is_shared else (".courseRemind.khfaPop:visible .el-icon-error",
                                              ".courseRemind:visible .el-icon-error",
@@ -377,7 +453,7 @@ class ZhihuishuAdapter(PlatformAdapter):
                     await button.click(timeout=2000)
             except Exception:
                 pass
-        if not self.is_shared:
+        if not self.is_shared or self.is_fusion:
             try:
                 await page.locator(".courseRemind.khfaPop").first.wait_for(
                     state="hidden", timeout=2000
@@ -797,12 +873,31 @@ class ZhihuishuAdapter(PlatformAdapter):
                 if owner._manual_lesson_key and owner._manual_lesson_key != lesson.key:
                     return False
                 await asyncio.sleep(.1)
-            header_handle = await lesson.handle.evaluate_handle("""el =>
-                el.closest('.el-collapse-item')?.querySelector('.el-collapse-item__header')
-            """)
-            header = header_handle.as_element()
-            if header and await header.get_attribute("aria-expanded") == "false":
-                await header.click(timeout=3000)
+            header = lesson.handle.locator(
+                'xpath=ancestor::*[contains(concat(" ",normalize-space(@class)," ")," el-collapse-item ")][1]'
+            ).locator('.el-collapse-item__header').first
+            try:
+                if await header.count() and await header.get_attribute("aria-expanded") == "false":
+                    try:
+                        await header.click(timeout=3000)
+                    except PlaywrightError:
+                        if page.is_closed():
+                            raise
+                        # 点击已生效但回执迟到时不再点击，否则会把章节重新折叠。
+                        if await header.get_attribute("aria-expanded") == "false":
+                            point = await _player_point(header)
+                            if (not point or await self.detect_question(page) or await self.detect_captcha(page)
+                                    or owner._manual_lesson_key and owner._manual_lesson_key != lesson.key):
+                                raise
+                            await page.mouse.click(point['x'], point['y'])
+                    await header.locator('xpath=self::*[@aria-expanded="true"]').wait_for(
+                        state='attached', timeout=3000)
+            except PlaywrightError as exc:
+                if page.is_closed():
+                    raise
+                logger.warn(f"展开《{lesson.title}》所在章节尚未确认，保留页面，稍后重读目录。")
+                logger.debug(f"章节展开详情 [{lesson.title}]：{exc}")
+                return False
             if lesson.kind == "chapter":
                 number = lesson.key.removeprefix("chapter:")
                 self._chapter_test_rank = int(number) if number.isdecimal() else None
@@ -949,6 +1044,10 @@ class ZhihuishuAdapter(PlatformAdapter):
                     return f"{progress}%"
                 return "100%" if lesson.finished else "0%"
             return ""
+        if self.is_fusion:
+            progress = page.locator("ul.list li.video.current_play .progress-num").first
+            if await progress.count():
+                return (await progress.text_content() or "").strip()
         for sel in (".percent", ".study-percent", ".progress-num"):
             try:
                 node = await page.query_selector(sel)
