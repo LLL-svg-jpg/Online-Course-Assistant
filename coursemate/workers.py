@@ -70,6 +70,7 @@ _EXPECTED_SIGNALS = (
     "No node found for selector",
     "Execution context was destroyed",
     "frame was detached",
+    "frame has been detached",
     "Timeout",
 )
 
@@ -80,8 +81,8 @@ def is_closed(exc: BaseException) -> bool:
 
 
 def is_expected(exc: BaseException) -> bool:
-    text = str(exc)
-    return any(sig in text for sig in _EXPECTED_SIGNALS)
+    text = str(exc).lower()
+    return any(sig.lower() in text for sig in _EXPECTED_SIGNALS)
 
 
 def _handle(exc: BaseException, who: str) -> bool:

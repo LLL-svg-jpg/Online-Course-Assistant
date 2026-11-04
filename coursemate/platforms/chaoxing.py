@@ -63,6 +63,39 @@ class ChaoxingAdapter(PlatformAdapter):
         self._reading = False
         self._read_done = False
         self._read_title = ''
+        self._manual_lesson_key = ''
+
+    def note_manual_lesson(self,key):
+        self._manual_lesson_key=key
+
+    async def _watch_manual_lessons(self,page):
+        page._coursemate_chapter_owner=self
+        if getattr(page,'_coursemate_chapter_watched',False):return
+        def selected(source,key):
+            owner=source['page']._coursemate_chapter_owner
+            if not owner._reading:owner.note_manual_lesson(key)
+        await page.expose_binding('coursemateSelectChaoxingLesson',selected)
+        script=r'''(() => {
+            if (!/(^|\.)chaoxing\.com$/.test(location.hostname)
+                || !/\/mycourse\/(studentstudy|studentcourse)\/?$/.test(location.pathname)) return;
+            document.addEventListener('click', event => {
+                if (!event.isTrusted) return;
+                const classic=event.target.closest('.posCatalog_select[id^="cur"],.chapter_item[id^="cur"]');
+                const row=classic||event.target.closest(__CATALOG__);
+                if (!row) return;
+                const link=row.closest('a[href]')||row.querySelector('a[href]');
+                const query=new URL(link?.href||location.href).searchParams;
+                const key=classic?classic.id:(row.dataset.knowledgeid
+                    ||row.closest('[data-knowledgeid]')?.dataset.knowledgeid
+                    ||row.closest('[id^="cur"]')?.id||row.closest('[id^="knowledge"]')?.id
+                    ||query.get('knowledgeid')||query.get('knowledgeId'));
+                if (!key) return;
+                if (window.coursemateExpectedChapterClick===key) return;
+                window.coursemateSelectChaoxingLesson(key);
+            },true);
+        })();'''.replace('__CATALOG__',json.dumps(self.NEW_CATALOG_SEL))
+        await page.add_init_script(script)
+        page._coursemate_chapter_watched=True
 
     async def study_unit(self,page,lesson,clock,config,provider,cache,should_stop):
         from ..chaoxing_tasks import read_course,study_chapter
@@ -288,7 +321,9 @@ class ChaoxingAdapter(PlatformAdapter):
     async def open_course(self, page: Page, url: str) -> str:
         from ..chaoxing_tasks import reading_url
         self._reading=reading_url(url);self._read_done=False
+        self._manual_lesson_key=''
         self.confirm_catalog_progress=not self._reading
+        if not self._reading:await self._watch_manual_lessons(page)
         await page.goto(url, wait_until="commit")
         await page.wait_for_timeout(2000)
         path=urlparse(page.url).path.rstrip('/')

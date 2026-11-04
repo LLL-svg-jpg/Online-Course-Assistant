@@ -314,7 +314,7 @@ async def study_course(
                 if adapter._manual_lesson_key != manual:
                     continue
                 adapter._manual_lesson_key = ""
-                adapter._knowledge_lessons.discard(manual)
+                if knowledge_handler is not None:adapter._knowledge_lessons.discard(manual)
                 logger.info(f"检测到你手动切换章节，已从《{lessons[index].title}》接着处理。", shift=True)
                 if config.answer_enabled and provider is not None and knowledge_handler is not None:
                     result = await check_knowledge(lessons[index])
@@ -401,7 +401,7 @@ async def study_course(
                 if result is None:
                     continue
                 knowledge_complete = result and knowledge_complete
-            if config.answer_enabled and await adapter.open_chapter_test(page):
+            if lesson.kind != 'knowledge' and config.answer_enabled and await adapter.open_chapter_test(page):
                 if should_stop():
                     raise StopRequested
                 await solve_chapter_test_once(page, adapter, config, provider, cache)

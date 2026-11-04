@@ -2,7 +2,7 @@
 
 **Windows 网课助手 · 智慧树 / 超星学习通 / 智慧职教**
 
-当前版本：**v1.1.1**。
+当前版本：**v1.1.2**。
 
 [![最新版本](https://img.shields.io/github/v/release/LLL-svg-jpg/Online-Course-Assistant)](https://github.com/LLL-svg-jpg/Online-Course-Assistant/releases/latest)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6)

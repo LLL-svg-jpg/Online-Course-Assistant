@@ -6,9 +6,10 @@ from dataclasses import dataclass
 import re
 import time
 from urllib.parse import urlsplit
+from playwright.async_api import Error
 
 from .answer.ai import match_option
-from .answer.base import AnswerResult, Option, Question
+from .answer.base import AnswerResult, Option, Question, normalize
 from .learning_resources import ready_images
 from .logger import Logger
 from .zhihuishu_assessment import blank_values, question_image, question_text
@@ -63,11 +64,13 @@ async def run_work(page,config,provider,cache,should_stop,*,auto_submit=None,clo
 async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=None):
     if not config.answer_enabled or should_stop():
         return False
+    if cache is not None and not config.answer_cache:cache=None
     frame, layout = await find_work(page)
     if layout is None:
         logger.warn('未出现已识别的作业组件，保留页面。')
         return False
     if await frame.locator('[mode="REVIEW_MODE"], .newAnswerBx:visible, .mark_answer:visible').count():
+        await cache_work_feedback(page,cache)
         logger.info('当前是已交作业的解析页，不修改原作答。')
         return True
     expired=frame.get_by_text('已截止，不能作答')
@@ -75,6 +78,7 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
         logger.warn('当前作业已截止，平台不允许作答，保留页面。')
         return False
     seen = set()
+    questions = []
     for _ in range(300):
         if should_stop():
             return False
@@ -85,6 +89,7 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
         seen.add(signature)
         for index,row in enumerate(rows):
             q = await read_work_question(row,layout,index,capture=False)
+            questions.append(q)
             controls = await text_controls(row)
             saved = await control_values(controls)
             if q.selected_keys or any(saved):
@@ -127,7 +132,47 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
     if not submit:
         logger.info('作业已填写，按设置保留供人工保存或提交。')
         return False
-    return await submit_work(frame,should_stop)
+    submitted=await submit_work(frame,should_stop)
+    if submitted:await cache_work_feedback(page,cache,questions)
+    return submitted
+
+
+async def cache_work_feedback(page,cache,questions=()):
+    if cache is None or not cache.enabled:return
+    source=page if hasattr(page,'frames') else page.page
+    if not (urlsplit(source.url).hostname or '').endswith('.chaoxing.com'):return
+    saved=0
+    layout=WorkLayout('.TiMu','.Zy_TItle','.Zy_ulTop > li')
+    for _ in range(30 if questions else 1):
+        rows=[]
+        for frame in source.frames:
+            try:rows.extend(await frame.locator('.TiMu:visible').filter(has=frame.locator('.newAnswerBx')).all())
+            except Error as exc:
+                from .chaoxing_tasks import frame_changed
+                if not frame_changed(exc):raise
+        if rows:break
+        await asyncio.sleep(.1)
+    for row in rows:
+        if not await row.locator('.newAnswerBx .myAnswerBx .marking_dui').count():continue
+        answer=row.locator('.newAnswerBx .myAnswer .answerCon')
+        if await answer.count()!=1:continue
+        text=(await answer.inner_text()).strip()
+        q=await read_work_question(row,layout,capture=False)
+        if not q.options:
+            q=next((item for item in questions if normalize(item.stem)==normalize(q.stem)),q)
+        if not q.is_choice:continue
+        if q.qtype=='judge':
+            aliases={'对':'true','正确':'true','√':'true','错':'false','错误':'false','×':'false'}
+            value=aliases.get(normalize(text),normalize(text))
+            keys=[o.key for o in q.options if aliases.get(normalize(o.text),normalize(o.text))==value]
+        else:
+            letters=re.sub(r'[\s,，、]+','',text).upper()
+            if not re.fullmatch('[A-Z]+',letters):continue
+            keys=list(letters)
+        if not keys or not set(keys)<={o.key for o in q.options} or q.qtype!='multiple' and len(keys)!=1:continue
+        cache.put(q,AnswerResult(option_keys=keys,confidence=1.0,reasoning='平台判定正确',source='verified'))
+        saved+=1
+    if saved:logger.info(f'已将 {saved} 道平台判对的题目更新到本地题库。')
 
 
 async def find_work(page):

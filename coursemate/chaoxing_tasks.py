@@ -59,9 +59,16 @@ async def read_course(adapter,page,clock,config,should_stop):
 
 async def study_chapter(adapter,page,lesson,clock,config,provider,cache,should_stop):
     for attempt in range(3):
+        if getattr(adapter,'_manual_lesson_key',''):return 'switched'
+        task=asyncio.create_task(_study_chapter(adapter,page,lesson,clock,config,provider,cache,should_stop))
         try:
-            return await _study_chapter(adapter,page,lesson,clock,config,provider,cache,should_stop)
+            while not task.done():
+                if getattr(adapter,'_manual_lesson_key',''):return 'switched'
+                await asyncio.wait({task},timeout=.1)
+            if getattr(adapter,'_manual_lesson_key',''):return 'switched'
+            return await task
         except Error as exc:
+            if getattr(adapter,'_manual_lesson_key',''):return 'switched'
             if not frame_changed(exc):raise
             logger.debug(f'学习通页面已重建，重新读取任务：{Logger.summarize(exc)}')
             if should_stop():return 'unconfirmed'
@@ -70,6 +77,9 @@ async def study_chapter(adapter,page,lesson,clock,config,provider,cache,should_s
                 current=next((item for item in await adapter.list_lessons(page) if item.key==lesson.key),None)
                 if current is None:return 'unconfirmed'
                 lesson=current
+        finally:
+            if not task.done():task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
     logger.warn('学习通任务页连续重建，尚未确认完成，保留页面。')
     return 'unconfirmed'
 
@@ -80,7 +90,16 @@ async def _study_chapter(adapter,page,lesson,clock,config,provider,cache,should_
     if should_stop():return 'unconfirmed'
     if not lesson.key or await adapter.active_lesson_key(page)!=lesson.key:
         target=lesson.handle.locator('.posCatalog_name[onclick],.catalog_name[onclick]')
-        await (target if await target.count()==1 else lesson.handle).click(timeout=5000)
+        target=target if await target.count()==1 else lesson.handle
+        handle=await target.element_handle(timeout=5000)
+        catalog=await handle.owner_frame()
+        await handle.dispose()
+        await catalog.evaluate('key=>window.coursemateExpectedChapterClick=key',lesson.key)
+        try:await target.click(timeout=5000)
+        finally:
+            try:await catalog.evaluate("window.coursemateExpectedChapterClick=''")
+            except Error as exc:
+                if not frame_changed(exc):raise
     await adapter.prepare_page(page)
     for _ in range(150):
         if should_stop():return 'unconfirmed'
