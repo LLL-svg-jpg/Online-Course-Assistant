@@ -15,8 +15,9 @@ from urllib.parse import urlparse
 
 import asyncio
 import base64
+import json
 
-from playwright.async_api import BrowserContext, Frame, Page
+from playwright.async_api import BrowserContext, Error, Frame, Page, TimeoutError as PlaywrightTimeoutError
 
 from ..answer.base import AnswerResult, Option, Question
 from ..logger import Logger
@@ -69,7 +70,23 @@ class ChaoxingAdapter(PlatformAdapter):
         return await study_chapter(self,page,lesson,clock,config,provider,cache,should_stop)
 
     async def chapter_completed(self,page,lesson):
+        key=json.dumps(lesson.key,ensure_ascii=False)
+        try:
+            for frame in page.frames:
+                node=frame.locator(f'{self.CATALOG_SEL}[id={key}],{self.HOME_CATALOG_SEL}[id={key}]')
+                if await node.count()==1:
+                    return await self._catalog_item_completed(node)
+        except Error as exc:
+            from ..chaoxing_tasks import frame_changed
+            if not frame_changed(exc):raise
         return any(item.key==lesson.key and item.finished for item in await self.list_lessons(page))
+
+    async def _catalog_item_completed(self,node):
+        return await node.evaluate('''(n,completed)=>{
+            const pending=n.querySelector(n.matches('.chapter_item')?'.knowledgeJobCount':'.jobUnfinishCount');
+            if(pending)return String(pending.value??pending.getAttribute('value')??'').trim()==='0';
+            return !!n.querySelector(completed);
+        }''',self.COMPLETED_SEL)
 
     async def confirm_lesson_completion(self,page,lesson):
         return await self.chapter_completed(page,lesson)
@@ -78,7 +95,22 @@ class ChaoxingAdapter(PlatformAdapter):
         from ..learning_resources import play_media
         if self._resource_frame is None or await self.detect_question(page) or await self.detect_captcha(page):
             return False
-        return await play_media(self._resource_frame)
+        frame=self._resource_frame
+        if await play_media(frame):return True
+        media=frame.locator('video:visible,audio').first
+        if not await media.count() or not await media.evaluate('v=>v.paused&&!v.ended&&!v.__coursemateManualHold'):return False
+        try:
+            if await media.is_visible():
+                await media.hover(timeout=2000)
+                if await play_media(frame):return True
+            control=frame.locator('.vjs-play-control:visible,.vjs-big-play-button:visible,#playButton:visible').first
+            if await control.count() and await control.is_enabled():
+                if await media.evaluate('v=>v.paused&&!v.ended&&!v.__coursemateManualHold'):
+                    await control.click(timeout=2000)
+                    return await media.evaluate('v=>!v.paused&&!v.ended')
+        except PlaywrightTimeoutError as exc:
+            logger.debug(f'学习通播放器暂不可点击：{Logger.summarize(exc)}')
+        return False
 
     async def tune_playback(self,page,speed,mute):
         from ..learning_resources import tune_media
@@ -259,10 +291,20 @@ class ChaoxingAdapter(PlatformAdapter):
         self.confirm_catalog_progress=not self._reading
         await page.goto(url, wait_until="commit")
         await page.wait_for_timeout(2000)
-        if urlparse(page.url).path.rstrip('/')=='/mycourse/stu':
-            chapter=page.locator('a[title="章节"][data-url*="/mycourse/studentcourse"]')
-            if await chapter.count()==1:await chapter.click(timeout=5000)
-        for sel in (".course-title", ".courseName", "h1.title"):
+        path=urlparse(page.url).path.rstrip('/')
+        home_title=''
+        if path.endswith('/mycourse/stu'):
+            chapter=page.locator('a[data-url*="/mycourse/studentcourse"]')
+            if await chapter.count()==1:
+                if path=='/mooc2-ans/mycourse/stu':
+                    name=page.locator('dd.textHidden.colorDeep:visible')
+                    if await name.count()==1:home_title=(await name.inner_text()).strip()
+                await chapter.click(timeout=5000)
+                if path=='/mooc2-ans/mycourse/stu':
+                    catalog=page.locator('iframe#frame_content-zj[src*="/mycourse/studentcourse"]')
+                    if await catalog.count()==1:
+                        await page.goto(await catalog.evaluate('n=>n.src'),wait_until='commit')
+        for sel in (".course-title", ".courseName", "h1.title", ".noteHead.noteDetail_head > div.title"):
             try:
                 node = await page.query_selector(sel)
                 if node:
@@ -272,16 +314,18 @@ class ChaoxingAdapter(PlatformAdapter):
                         return text
             except Exception:
                 continue
-        title=(await page.title() or "未知课程").strip()
+        title=home_title or (await page.title() or "未知课程").strip()
         if self._reading:
             if title in ('未知课程','学习通','超星学习通','超星',''):
-                logger.warn('已识别积分阅读入口，但未取得实际标题，请打开具体阅读课程。')
+                logger.warn('已识别阅读入口，但未取得实际标题，请打开具体阅读课程。')
                 return '打开失败'
             self._read_title=title
         return title
 
     async def prepare_page(self, page: Page) -> None:
         """关掉学习提示弹窗。超星进课时常弹"学习任务"提示挡住播放器。"""
+        close=page.locator('.cx-robot-side .side-close:visible')
+        if await close.count()==1:await close.click(timeout=2000)
         for js in (
             'document.querySelector(".maskDiv")?.remove();',
             'document.querySelector("#imgClose")?.click();',
@@ -293,6 +337,14 @@ class ChaoxingAdapter(PlatformAdapter):
                 pass
 
     async def list_lessons(self, page: Page) -> list[Lesson]:
+        from ..chaoxing_tasks import frame_changed
+        for attempt in range(3):
+            try:return await self._list_lessons(page)
+            except Error as exc:
+                if not frame_changed(exc) or attempt==2:raise
+                await asyncio.sleep(.2)
+
+    async def _list_lessons(self, page: Page) -> list[Lesson]:
         if self._reading:
             return [Lesson(self._read_title,None,self._read_done,page.url,'knowledge')]
         handles = None
@@ -341,17 +393,15 @@ class ChaoxingAdapter(PlatformAdapter):
                 else:
                     title = ((await handle.text_content()) or "").strip()
                 title = " ".join(title.split())[:60]
-                finished = await handle.locator(self.COMPLETED_SEL).count() > 0
-                pending = handle.locator(".knowledgeJobCount" if homepage else ".jobUnfinishCount").first
-                if await pending.count():
-                    value = str(await pending.evaluate("n=>n.value ?? n.getAttribute('value')") or '').strip()
-                    finished = value == "0"
+                finished = await self._catalog_item_completed(handle)
                 lessons.append(Lesson(
                     title=title or "未命名章节", handle=handle,
                     finished=finished, key=item_id,
                     kind='knowledge',
                 ))
-            except Exception:
+            except Exception as exc:
+                from ..chaoxing_tasks import frame_changed
+                if frame_changed(exc):raise
                 continue
         return lessons
 

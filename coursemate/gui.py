@@ -1169,6 +1169,12 @@ class CourseMateGUI:
                   style="Hint.TLabel").grid(row=1, column=0, columnspan=3, sticky="w")
         ttk.Label(box, text="只影响 AI 调用，不影响刷课的浏览器（浏览器走系统代理）",
                   style="Hint.TLabel").grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(box, text="AI 单题超时（秒）").grid(row=3, column=0, sticky="w", pady=(10, 0))
+        self.answer_timeout_var = tk.StringVar(value="45")
+        ttk.Entry(box, textvariable=self.answer_timeout_var, width=10).grid(
+            row=3, column=1, sticky="w", padx=(8, 0), pady=(10, 0))
+        ttk.Label(box, text="模型响应较慢时可延长等待", style="Hint.TLabel").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         # ---- 日志 ----
         box = section("日志")
@@ -2256,7 +2262,7 @@ class CourseMateGUI:
         "allow_high_speed": False, "captcha_popup": True,
         "answer_enabled": True, "retry_until_correct": True, "auto_submit": False,
         "exam_auto_submit": False,
-        "login_timeout_seconds": 120,
+        "login_timeout_seconds": 120, "answer_timeout": 45,
     }
 
     def _restore_defaults(self, confirm: bool = True) -> None:
@@ -2300,6 +2306,7 @@ class CourseMateGUI:
         self.high_speed_var.set(d["allow_high_speed"])
         self.captcha_popup_var.set(d["captcha_popup"])
         self.login_timeout_var.set(str(d["login_timeout_seconds"]))
+        self.answer_timeout_var.set(str(d["answer_timeout"]))
         self._apply_speed_ceiling()
         self.limit_var.set(str(int(d["limit_max_minutes"])))
         self.zhihuishu_daily_var.set(False)
@@ -2576,7 +2583,7 @@ class CourseMateGUI:
             "api_keys": dict(self._provider_keys),
             "model": self.model_var.get().strip(),
             "base_url": self.base_url_var.get().strip(),
-            "timeout": 45,
+            "timeout": self._answer_timeout_value(),
             "cache": self.cache_var.get(),
             "log_level": self.log_level_var.get(),
             "beep_on_captcha": self.beep_var.get(),
@@ -2596,6 +2603,15 @@ class CourseMateGUI:
             raise ValueError("登录／验证等待时间必须是至少 1 秒的数字。") from None
         if not math.isfinite(value) or value < 1:
             raise ValueError("登录／验证等待时间必须是至少 1 秒的数字。")
+        return value
+
+    def _answer_timeout_value(self) -> float:
+        try:
+            value = float(self.answer_timeout_var.get())
+        except ValueError:
+            raise ValueError("AI 单题超时必须是至少 1 秒的数字。") from None
+        if not math.isfinite(value) or value < 1:
+            raise ValueError("AI 单题超时必须是至少 1 秒的数字。")
         return value
 
     def load_config(self) -> None:
@@ -2650,6 +2666,7 @@ class CourseMateGUI:
         self.api_key_var.set(self._provider_keys.get(prov.key, ""))
         self.model_var.set(cfg.model)
         self.base_url_var.set(cfg.base_url or prov.base_url)
+        self.answer_timeout_var.set(f"{cfg.answer_timeout:g}")
         self.cache_var.set(cfg.answer_cache)
         self.log_level_var.set(cfg.log_level)
         self.beep_var.set(cfg.beep_on_captcha)

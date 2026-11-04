@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from .answer.ai import match_option
 from .answer.base import AnswerResult, Option, Question
+from .learning_resources import ready_images
 from .logger import Logger
 from .zhihuishu_assessment import blank_values, question_image, question_text
 
@@ -69,6 +70,10 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
     if await frame.locator('[mode="REVIEW_MODE"], .newAnswerBx:visible, .mark_answer:visible').count():
         logger.info('当前是已交作业的解析页，不修改原作答。')
         return True
+    expired=frame.get_by_text('已截止，不能作答')
+    if await expired.count() and await expired.first.is_visible():
+        logger.warn('当前作业已截止，平台不允许作答，保留页面。')
+        return False
     seen = set()
     for _ in range(300):
         if should_stop():
@@ -79,7 +84,7 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
             return False
         seen.add(signature)
         for index,row in enumerate(rows):
-            q = await read_work_question(row,layout,index)
+            q = await read_work_question(row,layout,index,capture=False)
             controls = await text_controls(row)
             saved = await control_values(controls)
             if q.selected_keys or any(saved):
@@ -91,6 +96,10 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
                 return False
             answer = cache.get(q) if cache is not None else None
             if answer is None and provider is not None:
+                if not await ready_images(row,should_stop):
+                    logger.warn('作业题图尚未完整加载，保留题目，不调用AI。')
+                    return False
+                q.image_data_url=await question_image(row)
                 answer = await provider.solve(q)
             if should_stop() or not isinstance(answer,AnswerResult) or answer.empty:
                 return False
@@ -123,7 +132,7 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
 
 async def find_work(page):
     for _ in range(150):
-        for frame in (page.frames if hasattr(page,'frames') else [page]):
+        for frame in (page.frames if hasattr(page,'frames') else [page]+page.child_frames):
             for layout in LAYOUTS:
                 if await frame.locator(layout.row+':visible').filter(has=frame.locator(layout.title)).count():
                     return frame,layout

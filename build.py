@@ -146,6 +146,7 @@ def build(
     dist_path: Path,
     work_path: Path,
     update_shortcut: bool = False,
+    desktop_checks: bool = True,
 ) -> int:
     """打包到指定目录。
 
@@ -157,7 +158,11 @@ def build(
     env["PYTHONUTF8"] = "1"
     print("正在检查登录停止、人工等待暂停和续播...")
     for name in ("test_login_stop.py", "test_manual_pause_regression.py", "test_playback_resume.py",
-                 "test_zhihuishu_collapsed_review.py"):
+                 "test_zhihuishu_collapsed_review.py", "test_chaoxing_issue4.py",
+                 "test_answer_timeout_setting.py", "test_chaoxing_fullflow.py"):
+        if not desktop_checks and name == "test_answer_timeout_setting.py":
+            print(f"按要求跳过会创建桌面窗口的 {name}。")
+            continue
         result = subprocess.run([sys.executable, str(ROOT / "tests" / name)], cwd=ROOT, env=env)
         if result.returncode:
             print(f"{name} 失败，停止构建。")
@@ -234,7 +239,7 @@ def build(
     exe = target / f"{APP_NAME}.exe"
     if exe.exists():
         size = exe.stat().st_size / 1024 / 1024
-        if sys.platform == "win32" and not onefile:
+        if sys.platform == "win32" and not onefile and desktop_checks:
             print("正在运行首次启动相关代码回归测试...")
             for name in ("test_gui_layout.py", "test_first_launch_visual.py"):
                 result = subprocess.run(
@@ -254,6 +259,8 @@ def build(
             print("截图已保存；任务栏与 Alt-Tab 图标仍须人工视觉复核。")
         elif onefile:
             print("单文件模式未执行首次启动视觉测试，不可视为视觉验收通过。")
+        elif sys.platform == "win32" and not desktop_checks:
+            print("按要求跳过桌面窗口与截图检查；本次构建未进行桌面视觉验收。")
         if update_shortcut:
             point_shortcut_at_exe(exe)
         else:
@@ -309,6 +316,8 @@ def main() -> int:
                         help="PyInstaller 工作目录；必须是新的版本子目录")
     parser.add_argument("--update-shortcut", action="store_true",
                         help="将根目录快捷方式改指向本次 exe")
+    parser.add_argument("--skip-desktop-checks", action="store_true",
+                        help="跳过桌面窗口与截图检查，不代表桌面视觉验收通过")
     args = parser.parse_args()
     problems = check_prerequisites()
     if problems:
@@ -317,7 +326,8 @@ def main() -> int:
             print(f"  · {p}")
         return 1
     try:
-        return build(args.onefile, args.distpath, args.workpath, args.update_shortcut)
+        return build(args.onefile, args.distpath, args.workpath, args.update_shortcut,
+                     desktop_checks=not args.skip_desktop_checks)
     except (ValueError, FileExistsError) as exc:
         print(f"无法安全打包：{exc}")
         return 2
