@@ -267,28 +267,35 @@ def build_provider(config) -> AnswerProvider | None:
 
 
 def match_option(result: AnswerResult, question: Question) -> list[str]:
-    """把 AI 的答案落到页面实际选项上，返回最终要点选的选项字母。
-
-    先信字母；字母对不上（超出选项范围）时用文本匹配兜底。
-    """
+    """完整匹配答案；不能用丢失选项后的残缺答案作答。"""
     valid = {opt.key.upper(): opt for opt in question.options}
-    # 不能假设 option_keys 已经是大写：缓存回读和手工构造都可能带小写
-    keys = [k.strip().upper() for k in result.option_keys]
-    keys = [k for k in keys if k in valid]
-    if keys:
-        return keys
+    keys = list(dict.fromkeys(k.strip().upper() for k in result.option_keys))
+    if any(k not in valid for k in keys) or question.qtype != "multiple" and len(keys) != 1:
+        keys = []
+    matched = _match_option_texts(result.option_texts, question)
+    if keys and matched and set(keys) != set(matched):
+        logger.warn("AI 答案字母与选项文字不一致，未采纳本次答案。")
+        return []
+    chosen = keys or matched
+    if question.qtype != "multiple" and len(chosen) != 1:
+        return []
+    if not keys and matched:
+        logger.debug(f"选项字母未命中，按文字唯一匹配到 {matched}")
+    return chosen
 
-    matched: list[str] = []
-    for wanted in result.option_texts:
+
+def _match_option_texts(texts: list[str], question: Question) -> list[str]:
+    options = [(opt.key.upper(), normalize(opt.text)) for opt in question.options]
+    matched = []
+    for wanted in texts:
         target = normalize(wanted)
         if not target:
-            continue
-        for opt in question.options:
-            body = normalize(opt.text)
-            if body and (body == target or target in body or body in target):
-                if opt.key.upper() not in matched:
-                    matched.append(opt.key.upper())
-                break
-    if matched:
-        logger.debug(f"选项字母未命中，按文本回退匹配到 {matched}")
+            return []
+        candidates = [key for key, body in options if body == target]
+        if not candidates:
+            candidates = [key for key, body in options if body and (target in body or body in target)]
+        if len(candidates) != 1:
+            return []
+        if candidates[0] not in matched:
+            matched.append(candidates[0])
     return matched

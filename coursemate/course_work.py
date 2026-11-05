@@ -12,7 +12,7 @@ from .answer.ai import match_option
 from .answer.base import AnswerResult, Option, Question, normalize
 from .learning_resources import ready_images
 from .logger import Logger
-from .zhihuishu_assessment import blank_values, question_image, question_text
+from .zhihuishu_assessment import blank_values, question_image, question_scope, question_text
 
 logger = Logger()
 
@@ -101,10 +101,11 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
                 return False
             answer = cache.get(q) if cache is not None else None
             if answer is None and provider is not None:
-                if not await ready_images(row,should_stop):
+                scope=await question_scope(row)
+                if not await ready_images(scope,should_stop):
                     logger.warn('作业题图尚未完整加载，保留题目，不调用AI。')
                     return False
-                q.image_data_url=await question_image(row)
+                q.image_data_url=await question_image(scope)
                 answer = await provider.solve(q)
             if should_stop() or not isinstance(answer,AnswerResult) or answer.empty:
                 return False

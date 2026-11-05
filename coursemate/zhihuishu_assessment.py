@@ -95,8 +95,16 @@ async def question_text(locator):
     return ' '.join(parts).strip()
 
 
+async def question_scope(row):
+    if await row.evaluate("n=>n.matches('.reading_answer,.filling_answer')"):
+        parent = row.locator('xpath=ancestor::*[contains(concat(" ",normalize-space(@class)," ")," questionLi ") or contains(concat(" ",normalize-space(@class)," ")," TiMu ")][1]')
+        if await parent.count():return parent
+    return row
+
+
 async def question_image(row):
-    media = row.locator('img:visible, canvas:visible, svg:visible, [class*="formula"]:visible')
+    row = await question_scope(row)
+    media = row.locator('img:visible, canvas:visible, svg:visible, [class*="formula"]:visible, .font-cxsecret:visible')
     if not await media.count():
         return ''
     await row.locator('img').evaluate_all('ns=>Promise.all(ns.map(n=>n.decode().catch(()=>{})))')

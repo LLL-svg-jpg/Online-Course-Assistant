@@ -66,6 +66,11 @@ async def extract_exam_questions(page: Page, capture_image: bool = True) -> list
         stem = " ".join((await title.inner_text()).split())
         type_field = row.locator('input[name^="type"]').first
         raw_type = await type_field.get_attribute("value") if await type_field.count() else ""
+        visible_type = re.search(r"[（(]\s*(单选题|多选题|判断题)\s*[，,）)]", (await row.inner_text())[:200])
+        if visible_type:
+            raw_type = {"单选题":"0", "多选题":"1", "判断题":"3"}[visible_type[1]]
+        elif raw_type in ("", "0") and await row.locator('.answerBg input[type="checkbox"]').count():
+            raw_type = "1"
         if raw_type in {'2','4','5','6','7','8','9','10','11','17'}:
             question=await read_work_question(row,LAYOUTS[0],index,capture=capture_image)
             question.context='exam'
@@ -177,7 +182,7 @@ async def _answer_visible(page: Page, questions: list[Question], provider: Answe
             continue
         keys = match_option(result, question)
         if question.qtype == "multiple" and len(keys) < 2:
-            logger.warn(f"考试本轮第 {number} 题是多选题，但 AI 只给出 {len(keys)} 个选项，留空供人工检查。")
+            logger.warn(f"考试本轮第 {number} 题是多选题，但本次答案仅可靠匹配到 {len(keys)} 个选项，留空供人工检查。")
             continue
         if keys and await fill_exam_answer(page, question, keys, number):
             answered += 1

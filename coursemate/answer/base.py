@@ -87,7 +87,7 @@ class AnswerResult:
 
     @property
     def empty(self) -> bool:
-        return not self.option_keys and not self.text
+        return not self.option_keys and not self.option_texts and not self.text
 
     def describe(self) -> str:
         if self.option_keys:
