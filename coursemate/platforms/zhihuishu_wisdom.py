@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from playwright.async_api import Error as PlaywrightError
 
 from ..answer.ai import match_option
-from ..answer.base import AnswerResult, Option, Question
+from ..answer.base import AnswerResult, Option, Question, visual_identity
 from ..logger import Logger
 from ..zhihuishu_knowledge import KnowledgeFeedback
 from .base import Lesson, register
@@ -343,7 +343,7 @@ class ZhihuishuWisdomAdapter(ZhihuishuAdapter):
             options.append(Option(key, " ".join((await row.locator('.preStyle').inner_text()).split())))
             if await row.locator('input').is_checked():
                 selected.append(key)
-        question = Question(stem, options, qtype=qtype, context="chapter", index=index, selected_keys=selected)
+        question = Question(stem, options, qtype=qtype, context="chapter", visual_id=await visual_identity(box.locator('.question-detail')), index=index, selected_keys=selected)
         if await box.locator('.stem img,.stem svg,.stem canvas').count():
             question.image_data_url = "data:image/png;base64," + base64.b64encode(await box.locator('.question-detail').screenshot()).decode('ascii')
         blanks = await box.locator('.object-fill-input').count()

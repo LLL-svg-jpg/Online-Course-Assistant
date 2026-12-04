@@ -5,7 +5,7 @@ import asyncio
 import re
 from urllib.parse import parse_qs, urlparse
 
-from playwright.async_api import BrowserContext, Page
+from playwright.async_api import BrowserContext, Page, TimeoutError as BrowserTimeout
 
 from ..logger import Logger
 from .base import Lesson, PlatformAdapter, register
@@ -121,37 +121,82 @@ class IcveAdapter(PlatformAdapter):
         if not class_id:
             logger.error("智慧职教地址缺少 classId，请复制视频播放页的完整地址。")
             return "打开失败"
-        await page.goto(self.course_list_url, wait_until="domcontentloaded")
         try:
-            await page.locator(".navItem .text, h5").filter(has_text="我的课程").first.wait_for(timeout=20000)
-        except Exception:
-            return "未登录"
-        if not await self.is_logged_in(page):
-            return "未登录"
-        try:
-            await page.wait_for_selector(".course .case", timeout=20000)
-            for tab in ("标准课程", "快速课程"):
-                await page.locator(".el-tabs__item").filter(has_text=tab).click()
-                await page.wait_for_load_state("networkidle", timeout=20000)
-                cards = await page.evaluate("""() => {
-                    const first = document.querySelector('.course .case');
-                    const data = first?.closest('.content')?.__vue__?.caselist
-                        || document.querySelector('.course')?.__vue__?.caselist || [];
-                    return data.map(x => ({classId: x.classId, name: x.courseName}));
-                }""")
-                index = next((i for i, card in enumerate(cards)
-                              if card["classId"] == class_id), None)
-                if index is not None:
-                    break
-            if index is None:
-                raise ValueError("classId not found")
-        except Exception:
-            logger.error("在‘我的课程’当前列表中找不到此班级，请确认该账号已加入课程。")
+            course_name = await self._open_class(page, url)
+        except RuntimeError as exc:
+            logger.warn(str(exc))
             return "打开失败"
-        await page.locator(".course .case").nth(index).get_by_role("button", name="查看").click()
-        await page.wait_for_url("**/spoccourseIndex", timeout=20000)
         await page.wait_for_selector(".listItem", timeout=20000)
-        return cards[index]["name"] or "智慧职教课程"
+        return course_name
+
+    async def _open_class(self, page: Page, url: str) -> str:
+        """通过网页进入地址指定的班级，让平台建立该班的学习会话。"""
+        target = urlparse(url)
+        class_id = parse_qs(target.query)["classId"][0]
+        standard = urlparse(self.index_url).path
+        fast = "/study/studentFast/classroom"
+        await page.goto(self.course_list_url, wait_until="domcontentloaded", timeout=30000)
+        for label, pane, criteria, path in (("标准课程", "#pane-first", "1", standard),
+                                           ("快速课程", "#pane-second", "0", fast)):
+            if target.path in (standard, fast) and target.path != path:
+                continue
+            tab = page.locator('[role="tab"],.el-tabs__item').filter(has_text=label)
+            await tab.first.click(timeout=12000)
+            panel = page.locator(pane)
+            # 旧版卡片没有查询面板，班级 ID 保存在渲染卡片的 Vue 列表里。
+            await page.locator(f"{pane}:visible,.course .case:visible").first.wait_for(timeout=15000)
+            if not await panel.count():
+                await page.wait_for_load_state("networkidle", timeout=20000)
+                cards = page.locator(".course .case")
+                rows = await cards.first.evaluate("""card => {
+                    const list = card.closest('.content')?.__vue__?.caselist
+                        || card.closest('.course')?.__vue__?.caselist || [];
+                    return list.map(row => [String(row.classId), row.courseName]);
+                }""")
+                for index, (key, name) in enumerate(rows):
+                    if key == class_id:
+                        await cards.nth(index).get_by_role("button", name="查看", exact=True).click()
+                        await page.wait_for_url(lambda link: urlparse(link).path.rstrip("/") == path, timeout=15000)
+                        return name or "智慧职教课程"
+                continue
+            await panel.locator(".el-loading-mask:visible").first.wait_for(state="hidden", timeout=15000)
+            button = panel.get_by_role("button", name="查询", exact=True)
+            page_number = 1
+            seen = 0
+            while True:
+                def matches(response):
+                    parsed = urlparse(response.url)
+                    query = parse_qs(parsed.query)
+                    return (parsed.hostname == "zjy2.icve.com.cn" and response.request.method == "GET"
+                            and parsed.path.endswith("/spoc/courseInfoStudent/myCourseListNew")
+                            and query.get("pageNum") == [str(page_number)]
+                            and query.get("isCriteria") == [criteria])
+
+                try:
+                    async with page.expect_response(matches, timeout=15000) as event:
+                        await button.click()
+                    response = await event.value
+                    data = await response.json()
+                except (BrowserTimeout, ValueError) as exc:
+                    raise RuntimeError("智慧职教没有返回班级信息，请核对网页登录状态。") from exc
+                if not response.ok or not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+                    raise RuntimeError("智慧职教未返回可识别的班级信息。")
+                for index, row in enumerate(data["rows"]):
+                    if str(row["classId"]) == class_id:
+                        name = str(row["courseName"]).strip()
+                        card = panel.locator(".caselist .case").nth(index)
+                        await card.locator(".contbox-tit").filter(has_text=name).wait_for(timeout=8000)
+                        await card.get_by_role("button", name="查看", exact=True).last.click(timeout=8000)
+                        await page.wait_for_url(lambda link: urlparse(link).path.rstrip("/") == path, timeout=15000)
+                        return name
+                seen += len(data["rows"])
+                if seen >= int(data["total"]):
+                    break
+                if not data["rows"]:
+                    raise RuntimeError("智慧职教班级分页不完整，请重新打开。")
+                page_number += 1
+                button = panel.locator(".btn-next:visible").first
+        raise RuntimeError("当前账号的智慧职教课程列表中找不到这个班级。")
 
     async def _open_index(self, page: Page) -> None:
         if page.url.split("?")[0] != self.index_url:
@@ -255,7 +300,7 @@ class IcveAdapter(PlatformAdapter):
         expected_keys = self._known_keys - self._known_finished_keys
         for attempt in range(3):
             data = await self._read_catalog(page, focus_paths, expected_keys, observe_all)
-            keys = {item["id"] for item in data if item["type"] in supported}
+            keys = {item["id"] for item in data}
             missing = self._known_keys - keys
             unconfirmed_missing = missing - self._known_finished_keys
             if not unconfirmed_missing:
@@ -284,16 +329,13 @@ class IcveAdapter(PlatformAdapter):
             await self._refresh_catalog(page, unconfirmed_missing)
         self._known_keys.update(keys)
         self._known_finished_keys.update(
-            item["id"] for item in data
-            if item["type"] in supported and item["speed"] >= 100
+            item["id"] for item in data if item["speed"] >= 100
         )
-        self._known_titles.update(
-            {item["id"]: item["name"] for item in data if item["type"] in supported}
-        )
+        self._known_titles.update({item["id"]: item["name"] for item in data})
         self._paths = {item["id"]: tuple(item["path"]) for item in data}
         lessons = [Lesson(item["name"], item["id"], item["speed"] >= 100,
-                          item["id"], item["type"])
-                   for item in data if item["type"] in supported]
+                          item["id"], item["type"] if item["type"] in supported else "manual")
+                   for item in data]
         for i, lesson in enumerate(lessons):
             if lesson.key == self._start_id and lesson.finished:
                 self._start_id = next(

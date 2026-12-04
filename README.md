@@ -2,7 +2,7 @@
 
 **Windows 网课助手 · 智慧树 / 超星学习通 / 智慧职教**
 
-当前版本：**v1.1.3**。
+当前版本：**v1.1.4**。
 
 [![最新版本](https://img.shields.io/github/v/release/LLL-svg-jpg/Online-Course-Assistant)](https://github.com/LLL-svg-jpg/Online-Course-Assistant/releases/latest)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6)
@@ -34,6 +34,8 @@ A Windows online course assistant for Zhihuishu, Chaoxing and ICVE, with per-cou
 
 - 登录与验证等待时限：在“设置 → 运行”中调整，验证时可按设置响铃。
 - AI 功能：需自行配置 API Key，服务商调用可能收费。
+- 题库导入：在“设置 → 本地题库”选择 XLSX、CSV、TSV、JSON 或结构化 TXT，核对字段和答案后导入。原文件保留。
+- 每轮运行结束时，运行日志汇总题库命中、AI 调用、超时、选项匹配失败和服务商报告的 Token。
 
 ## 支持范围
 

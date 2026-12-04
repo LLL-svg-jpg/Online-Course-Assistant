@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 from playwright.async_api import BrowserContext, Error as PlaywrightError, Page
 
-from ..answer.base import AnswerResult, Option, Question
+from ..answer.base import AnswerResult, Option, Question, visual_identity
 from ..logger import Logger
 from .base import Lesson, PlatformAdapter, register
 
@@ -1168,7 +1168,7 @@ class ZhihuishuAdapter(PlatformAdapter):
             type_node = await page.query_selector("#playTopic-dialog .title-tit")
             type_text = (await type_node.text_content() or "") if type_node else ""
             qtype = self._guess_type(type_text + stem, options)
-            return Question(stem=stem, options=options, qtype=qtype, index=index)
+            return Question(stem=stem, visual_id=await visual_identity(page.locator("#playTopic-dialog")), options=options, qtype=qtype, index=index)
         except Exception as exc:
             logger.debug(f"提取题目失败：{Logger.summarize(exc)}")
             return None

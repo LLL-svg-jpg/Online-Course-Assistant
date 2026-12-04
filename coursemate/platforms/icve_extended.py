@@ -24,6 +24,7 @@ def mode_for(url):
     if (host in ('courshare.cn','webtrn.cn') or host.endswith(('.courshare.cn','.webtrn.cn'))) and path=='/learnspace/learn/learn/templateeight/index.action':return 'mooc'
     if host in ('www.icve.com.cn','icve.com.cn') and path in ('/study/directory/directory_list.html','/study/directory/dir_course.html'):return 'center'
     if host=='zyk.icve.com.cn' and re.fullmatch(r'/icve-study/coursePreview/(?:spoccourseIndex|courseware)(?:/courseware)?',path):return 'resource'
+    if host=='zjy2.icve.com.cn' and path=='/study/studentFast/classroom' and parse_qs(p.query).get('classId'):return 'fast-class'
     if host=='zjy2.icve.com.cn' and path in ('/study/studentFast/classroomNow','/study/studentFast/courseware'):return 'fast'
     return ''
 
@@ -57,12 +58,30 @@ class IcveExtendedAdapter(IcveAdapter):
         return await super().is_logged_in(page)
 
     async def login(self,page,context,username,password):
+        if mode_for(self.task_url)=='fast-class':
+            return await super().login(page,context,username,password)
         await page.goto(self.task_url,wait_until='domcontentloaded',timeout=45000)
         logger.info('已打开此智慧职教学习端；若要求登录，请在浏览器完成。')
         while not await self.is_logged_in(page):await asyncio.sleep(.5)
 
     async def open_course(self,page,url):
         self.mode=mode_for(url)
+        class_name=''
+        if self.mode=='fast-class':
+            class_name=await self._open_class(page,url)
+            await page.get_by_role('tab',name='内容资源',exact=True).click(timeout=12000)
+            dates=page.locator('.classroom_activities .conCen .listItem')
+            try:
+                await dates.first.wait_for(timeout=12000)
+            except Exception:
+                logger.warn('快速课堂未读取到内容资源日期，请确认课程目录。')
+                return '打开失败'
+            if await dates.count()==1 and not await page.locator('.el-pagination .btn-next:enabled:visible').count():
+                await dates.first.get_by_role('button').click(timeout=8000)
+            else:
+                logger.info('快速班有多个课堂日期，请在网页选择本次要学习的课堂。')
+            await page.wait_for_url('**/studentFast/classroomNow**',timeout=120000)
+            self.mode='fast'
         self.confirm_catalog_progress=self.mode not in ('center','fast')
         self._viewed.clear();self._catalog=[]
         title=asyncio.get_running_loop().create_future()
@@ -73,7 +92,8 @@ class IcveExtendedAdapter(IcveAdapter):
                 if isinstance(name,str) and name.strip() and not title.done():title.set_result(name.strip())
         page.on('response',receive)
         try:
-            await page.goto(url,wait_until='domcontentloaded',timeout=45000)
+            if not class_name:
+                await page.goto(url,wait_until='domcontentloaded',timeout=45000)
             self._catalog_url=page.url
             await self._prepare_catalog(page)
             if self.mode=='ai':
@@ -81,7 +101,7 @@ class IcveExtendedAdapter(IcveAdapter):
                 await name.wait_for(state='visible',timeout=15000)
                 course=(await name.inner_text()).strip()
             else:
-                course=(await page.title()).strip()
+                course=class_name or (await page.title()).strip()
                 if course in ('','智慧职教','智慧学习中心','MOOC学院','课程学习','智慧职教MOOC学院'):
                     try:course=await asyncio.wait_for(asyncio.shield(title),15)
                     except asyncio.TimeoutError:

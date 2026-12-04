@@ -8,7 +8,7 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 from .answer.ai import match_option
-from .answer.base import AnswerResult, Option, Question, normalize
+from .answer.base import AnswerResult, Option, Question, normalize, visual_identity
 from .logger import Logger
 from .paths import user_file
 
@@ -28,6 +28,8 @@ class KnowledgeFeedback:
     def identity(question):
         content = [normalize(question.stem), question.qtype,
                    sorted(normalize(option.text) for option in question.options)]
+        if question.image_identity:
+            content.append(question.image_identity)
         return hashlib.sha256(json.dumps(content, ensure_ascii=False).encode()).hexdigest()
 
     @staticmethod
@@ -115,7 +117,7 @@ async def read_question(row, index: int) -> Question:
         if await label.locator("input").is_checked():
             selected.append(key)
     return Question(stem, options, qtype=qtype, context="chapter", index=index,
-                    selected_keys=selected)
+                    visual_id=await visual_identity(row), selected_keys=selected)
 
 
 async def solve_practice(page, provider, should_stop, feedback=None, label="", cache=None) -> bool:

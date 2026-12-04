@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -17,6 +18,36 @@ QuestionType = Literal["single", "multiple", "judge", "fill", "unknown"]
 _WS = re.compile(r"\s+")
 # 题干里常见的干扰前缀：序号、题型标注、分值
 _NOISE = re.compile(r"^[\s\d\.、,，)）]*(?:（?[单多]选题?）?|判断题|填空题|简答题)?[\s:：]*")
+_NUMBER_LABEL = re.compile(r"^\s*\d+(?:[.．]\s+|、\s*)(?![\s\d])")
+_TYPE_LABEL = re.compile(r"^\s*[（(](?:单选题|多选题|判断题|填空题|简答题)(?:\s*[,，]\s*\d+(?:\.\d+)?\s*分)?[）)]\s*")
+JUDGEMENT_TEXT = {"对":"对", "正确":"对", "√":"对", "true":"对",
+                  "错":"错", "错误":"错", "×":"错", "false":"错"}
+
+
+def _stem(text):
+    return normalize(_TYPE_LABEL.sub("", _NUMBER_LABEL.sub("", text)))
+
+
+async def visual_identity(scope):
+    """识别题图本身，避开选中状态、题号及页边水印。"""
+    parts = []
+    for node in await scope.locator(
+        'img:visible,svg:visible,canvas:visible,math:visible,[class*="formula"]:visible,.font-cxsecret:visible'
+    ).all():
+        value = await node.evaluate("""n => {
+            if (n.tagName === 'IMG') {
+                const src = n.currentSrc || n.src;
+                if (src.startsWith('data:') || !n.naturalWidth) return src;
+                return null;
+            }
+            if (n.tagName === 'CANVAS' || n.matches('.font-cxsecret')) return null;
+            return n.outerHTML;
+        }""")
+        if value is None:
+            value = hashlib.sha256(await node.screenshot(timeout=5000)).hexdigest()
+        if value:
+            parts.append(value)
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest() if parts else ""
 
 
 def normalize(text: str) -> str:
@@ -56,16 +87,36 @@ class Question:
     selected_keys: list[str] = field(default_factory=list)
     # 网站已给出的错题反馈，仅作为 AI 重答依据，不参与题目身份。
     feedback: str = ""
+    visual_id: str | None = None
+
+    @property
+    def image_identity(self) -> str:
+        if self.visual_id is not None:
+            return self.visual_id
+        return hashlib.sha256(self.image_data_url.encode()).hexdigest() if self.image_data_url else ""
+
+    def option_identity(self, text: str) -> str:
+        text = normalize(text)
+        return JUDGEMENT_TEXT.get(text, text) if self.qtype == "judge" else text
+
+    @property
+    def cache_key(self) -> str:
+        texts = [self.option_identity(o.text) for o in self.options]
+        image = self.image_identity
+        options = [(o.key, t) for o, t in zip(self.options, texts)] if image else sorted(texts)
+        data = [_stem(self.stem), self.qtype, options, image]
+        return "v2:" + hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
 
     @property
     def fingerprint(self) -> str:
-        """缓存键：题干 + 选项文本的哈希。
+        """页面回读还须核对选项顺序，避免切题后沿用原来的字母。"""
+        data = [_stem(self.stem), self.qtype, [(o.key, normalize(o.text)) for o in self.options], self.image_identity]
+        return hashlib.sha256(json.dumps(data).encode()).hexdigest()[:32]
 
-        只用题干不够 —— 同一题干在不同课程可能有不同选项集。
-        """
-        payload = normalize(_NOISE.sub("", self.stem))
-        payload += "||" + "|".join(normalize(o.text) for o in self.options)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+    @property
+    def legacy_fingerprint(self) -> str:
+        payload = normalize(_NOISE.sub("", self.stem)) + "||" + "|".join(normalize(o.text) for o in self.options)
+        return hashlib.sha256(payload.encode()).hexdigest()[:32]
 
     @property
     def is_choice(self) -> bool:

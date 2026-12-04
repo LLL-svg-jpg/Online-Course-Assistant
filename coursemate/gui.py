@@ -1211,6 +1211,8 @@ class CourseMateGUI:
             side="left", padx=(8, 0))
         self.cache_stat_label = ttk.Label(box, text="", style="Hint.TLabel")
         self.cache_stat_label.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        from .bank_dialog import choose_bank
+        ttk.Button(box, text="导入题库", command=lambda: choose_bank(self)).grid(row=4, column=0, sticky="w")
 
         # ---- 数据与重置 ----
         box = section("数据")

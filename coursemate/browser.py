@@ -125,6 +125,8 @@ async def open_context(browser, config: Config,
         context_args["viewport"] = {"width": width, "height": height}
     if account is not None:
         state_path = account_storage_path(account)
+        if not state_path.exists() and "（" in account.get("platform", ""):
+            state_path = account_storage_path(dict(account, platform=account["platform"].split("（", 1)[0]))
         if state_path.exists():
             try:
                 state = json.loads(state_path.read_text(encoding="utf-8"))

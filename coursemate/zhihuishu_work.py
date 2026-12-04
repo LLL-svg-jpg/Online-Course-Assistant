@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import Page
 
 from .answer.ai import match_option
-from .answer.base import AnswerProvider, AnswerResult, Option, Question
+from .answer.base import AnswerProvider, AnswerResult, Option, Question, visual_identity
 from .answer.cache import AnswerCache
 from .logger import Logger
 
@@ -288,7 +288,7 @@ async def extract_questions(page: Page, capture_image: bool = True) -> list[Ques
                 pass
         questions.append(Question(stem=stem, options=options, qtype=qtype,
                                   context="exam", index=index,
-                                  selected_keys=selected, image_data_url=image_data_url))
+                                  selected_keys=selected, visual_id=await visual_identity(row), image_data_url=image_data_url))
     return questions
 
 

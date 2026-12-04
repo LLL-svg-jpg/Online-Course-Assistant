@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import Error as PlaywrightError
 
 from .answer.ai import match_option
-from .answer.base import AnswerResult, Option, Question
+from .answer.base import AnswerResult, Option, Question, visual_identity
 from .logger import Logger
 from .zhihuishu_knowledge import KnowledgeFeedback
 
@@ -146,7 +146,7 @@ async def read_question(row, layout, index=0, capture=True):
     if blanks > 1:
         stem += f'\n[共{blanks}空，请在 text 中按顺序返回 JSON 字符串数组]'
     return Question(stem, options, qtype=qtype, context='chapter', index=index,
-                    selected_keys=chosen, image_data_url=await question_image(row) if capture else '')
+                    selected_keys=chosen, visual_id=await visual_identity(row), image_data_url=await question_image(row) if capture else '')
 
 
 def blank_values(text, count):
@@ -203,6 +203,8 @@ async def solve_row(row, layout, provider, cache, feedback, should_stop):
     if should_stop() or not isinstance(answer, AnswerResult) or answer.empty:
         return False
     keys = match_option(answer, q) if q.is_choice else []
+    if q.is_choice and not keys:
+        return False
     if feedback.rejected(q, keys, answer.text if q.qtype == 'fill' else ''):
         logger.warn('新版测评答案与网站已判错记录相同，停止重复提交。')
         return False
@@ -351,7 +353,7 @@ async def read_preview(page, feedback, cache):
             option_rows = row.locator('.letterSort').locator('..')
         options = [Option(chr(65+i), await option_text(n)) for i,n in enumerate(await option_rows.all())]
         chosen = [o.key for node,o in zip(await option_rows.all(),options) if await selected(node)]
-        q = Question(stem, options, qtype=qtype, context='chapter', selected_keys=chosen)
+        q = Question(stem, options, qtype=qtype, context='chapter', selected_keys=chosen, visual_id=await visual_identity(row))
         answer = ' '.join(await row.locator('.answer-title:visible').all_inner_texts())
         verdict = ' '.join(await row.locator('.question-result:visible').all_inner_texts())
         wrong = '回答错误' in verdict or bool(await row.locator('.question-result.error:visible').count())

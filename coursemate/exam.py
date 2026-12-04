@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import Page
 
 from .answer.ai import match_option
-from .answer.base import AnswerProvider, AnswerResult, Option, Question
+from .answer.base import AnswerProvider, AnswerResult, Option, Question, visual_identity
 from .answer.cache import AnswerCache
 from .logger import Logger
 from .course_work import LAYOUTS,control_values,fill_work_question,read_work_question,text_controls
@@ -99,7 +99,7 @@ async def extract_exam_questions(page: Page, capture_image: bool = True) -> list
         questions.append(Question(
             stem=stem or f"考试第 {index + 1} 题", options=options, qtype=qtype,
             context="exam", index=index, selected_keys=selected,
-            image_data_url=image_data_url,
+            visual_id=await visual_identity(row), image_data_url=image_data_url,
         ))
     return questions
 

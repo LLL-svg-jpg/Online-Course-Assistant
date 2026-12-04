@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error, TimeoutError as PlaywrightTimeoutError
 
-from .learning_resources import read_surface,read_book_preview,ready_images
+from .learning_resources import media_status,read_surface,read_book_preview,ready_images
 from .logger import Logger
 
 logger=Logger()
@@ -168,11 +168,16 @@ async def _study_chapter(adapter,page,lesson,clock,config,provider,cache,should_
                 elif await frame.locator('.swiper-container').count():
                     if not await read_surface(frame,lambda:should_stop() or clock.reached(config.limit_max_minutes)):return 'limit' if clock.reached(config.limit_max_minutes) else 'unconfirmed'
                 elif await frame.locator('video,audio').count():
+                    media=frame.locator('video,audio')
                     for _ in range(3*3600):
                         if should_stop():return 'unconfirmed'
                         if config.limit_max_minutes and clock.reached(config.limit_max_minutes):return 'limit'
                         if await task['box'].evaluate("n=>n.classList.contains('ans-job-finished')"):break
-                        if await frame.locator('video,audio').first.evaluate('v=>v.ended'):break
+                        ended,error=await media_status(media)
+                        if error:
+                            logger.warn(f'学习通媒体无法播放（浏览器错误码 {error}），本节待处理。')
+                            return 'unconfirmed'
+                        if ended:break
                         if not await adapter.detect_question(page) and not await adapter.detect_captcha(page):
                             await adapter.ensure_playing(page)
                         await asyncio.sleep(.5)
@@ -277,10 +282,14 @@ async def watch_media_popup(adapter,frame,box,control,clock,config,should_stop):
         for _ in range(3*3600):
             if should_stop():return 'unconfirmed'
             if config.limit_max_minutes and clock.reached(config.limit_max_minutes):return 'limit'
-            if await box.evaluate("n=>n.classList.contains('ans-job-finished')") or await video.locator('video:visible').first.evaluate('v=>v.ended'):
+            ended,error=await media_status(video.locator('video:visible'))
+            if await box.evaluate("n=>n.classList.contains('ans-job-finished')") or ended:
                 adapter._resource_frame=frame
                 await child.close()
                 return 'finished'
+            if error:
+                logger.warn(f'学习通视频无法播放（浏览器错误码 {error}），本节待处理。')
+                return 'unconfirmed'
             await adapter.ensure_playing(child)
             await asyncio.sleep(1)
     finally:

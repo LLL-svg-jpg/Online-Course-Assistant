@@ -9,7 +9,7 @@ import re
 from playwright.async_api import Error as PlaywrightError
 
 from .answer.ai import match_option
-from .answer.base import AnswerResult, Option, Question
+from .answer.base import AnswerResult, Option, Question, visual_identity
 from .logger import Logger
 from .zhihuishu_knowledge import KnowledgeFeedback
 from .zhihuishu_assessment import question_text, question_image, image_text
@@ -109,7 +109,7 @@ async def extract_questions(page, capture=False) -> list[Question]:
             if await node.locator(".class-question-select.isSelect").count():
                 selected.append(key)
         questions.append(Question(stem, options, qtype=qtype, index=index, selected_keys=selected,
-                                  image_data_url=await question_image(row) if capture else ''))
+                                  visual_id=await visual_identity(row), image_data_url=await question_image(row) if capture else ''))
     return questions
 
 

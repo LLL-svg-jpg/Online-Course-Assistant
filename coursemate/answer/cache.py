@@ -55,21 +55,23 @@ class AnswerCache:
         with _TEXT_VIEW_LOCK:
             path = self.path.with_name("题库查看.txt")
             rows = self._conn.execute(
-                "SELECT fingerprint,stem,qtype,option_keys,option_texts,answer_text "
+                "SELECT fingerprint,stem,qtype,option_keys,option_texts,answer_text,reasoning "
                 "FROM answers ORDER BY created_at,fingerprint"
             ).fetchall()
             lines = ["Online Course Assistant 本地题库", f"答案记录：{len(rows)} 条",
                      "此文件随题库自动更新；修改此文件不会改变软件题库。",
                      "历史记录缺少的题干，遇到原题后补全；未保存的完整选项无法恢复。", ""]
             types = {"single": "单选题", "multiple": "多选题", "judge": "判断题", "unknown": "待补全"}
-            for index, (fingerprint, stem, qtype, keys, texts, answer) in enumerate(rows, 1):
+            for index, (fingerprint, stem, qtype, keys, texts, answer, reasoning) in enumerate(rows, 1):
                 lines.extend([f"========== 第{index}条 ==========",
                               f"题干：{stem or '【历史记录未保存题干，遇到原题后补全】'}",
                               f"题型：{types.get(qtype, qtype)}"])
+                if reasoning == "用户导入":
+                    lines.append("来源：用户导入，未经平台判定")
                 if keys := json.loads(keys):
                     lines.append("答案选项：" + "、".join(keys))
                 if texts := json.loads(texts):
-                    lines.extend(["正确答案内容：", *["  " + text for text in texts]])
+                    lines.extend(["导入答案内容：" if reasoning == "用户导入" else "正确答案内容：", *["  " + text for text in texts]])
                 if answer:
                     lines.append("答案文本：" + answer)
                 lines.extend([f"题目索引：{fingerprint}", ""])
@@ -122,27 +124,50 @@ class AnswerCache:
                 )
             self._conn.execute("INSERT INTO cache_migrations VALUES (?)", ("knowledge-feedback-v1",))
 
+    def find_key(self, question: Question) -> str | None:
+        key = question.cache_key
+        if self._conn.execute("SELECT 1 FROM answers WHERE fingerprint=?", (key,)).fetchone():
+            return key
+        if question.image_identity:
+            return None
+        old = question.legacy_fingerprint
+        record = self._conn.execute("SELECT stem,qtype FROM answers WHERE fingerprint=?", (old,)).fetchone()
+        if record and normalize(record[0]) == normalize(question.stem) and record[1] == question.qtype:
+            return old
+        if question.is_choice:
+            key = self._knowledge_key(question)
+            if self._conn.execute("SELECT 1 FROM answers WHERE fingerprint=?", (key,)).fetchone():
+                return key
+        return None
+
     def get(self, question: Question) -> AnswerResult | None:
         if not self._conn:
             return None
-        fingerprint = question.fingerprint
+        fingerprint = self.find_key(question)
+        if fingerprint is None:
+            return None
         query = ("SELECT option_keys, option_texts, answer_text, confidence, reasoning "
                  "FROM answers WHERE fingerprint = ?")
         row = self._conn.execute(query, (fingerprint,)).fetchone()
-        if not row and question.is_choice:
-            fingerprint = self._knowledge_key(question)
-            row = self._conn.execute(query, (fingerprint,)).fetchone()
         if not row:
             return None
-        keys, texts, answer_text, confidence, reasoning = row
-        if fingerprint.startswith("knowledge:"):
-            correct = [normalize(text) for text in json.loads(texts)]
-            mapped = [option.key for option in question.options if normalize(option.text) in correct]
-            if len(mapped) != len(correct) or (question.qtype != "multiple" and len(mapped) != 1):
+        keys_json, texts_json, answer_text, confidence, reasoning = row
+        keys, texts = json.loads(keys_json), json.loads(texts_json)
+        if question.is_choice and not question.image_identity:
+            correct = {question.option_identity(text) for text in texts}
+            mapped = [option for option in question.options if question.option_identity(option.text) in correct]
+            if (not correct or "" in correct or len(mapped) != len(correct)
+                    or {question.option_identity(o.text) for o in mapped} != correct
+                    or (question.qtype != "multiple" and len(mapped) != 1)):
                 return None
-            keys = json.dumps(mapped)
+            keys = [o.key for o in mapped]
+            texts = [o.text for o in mapped]
+        if fingerprint.startswith("knowledge:"):
             self._conn.execute("UPDATE answers SET stem=?,qtype=?,option_keys=? WHERE fingerprint=?",
-                               (question.stem[:500], question.qtype, keys, fingerprint))
+                               (question.stem[:500], question.qtype, json.dumps(keys), fingerprint))
+        elif fingerprint != question.cache_key:
+            self._conn.execute("UPDATE answers SET fingerprint=? WHERE fingerprint=?", (question.cache_key, fingerprint))
+            fingerprint = question.cache_key
         self._conn.execute(
             "UPDATE answers SET hits = hits + 1 WHERE fingerprint = ?",
             (fingerprint,),
@@ -150,9 +175,12 @@ class AnswerCache:
         self._conn.commit()
         if fingerprint.startswith("knowledge:"):
             self._sync_text_view()
+        from .usage import current_usage
+        if usage := current_usage.get():
+            usage.hits += 1
         return AnswerResult(
-            option_keys=json.loads(keys),
-            option_texts=json.loads(texts),
+            option_keys=keys,
+            option_texts=texts,
             text=answer_text,
             confidence=float(confidence),
             reasoning=reasoning,
@@ -163,11 +191,24 @@ class AnswerCache:
         # 空答案不入库：否则一次网络故障会被永久缓存成"这题答不出来"
         if not self._conn or result.empty:
             return
-        fingerprint = question.fingerprint
-        if question.is_choice:
-            legacy = self._knowledge_key(question)
-            if self._conn.execute("SELECT 1 FROM answers WHERE fingerprint=?", (legacy,)).fetchone():
-                fingerprint = legacy
+        with self._conn:
+            fingerprint = self.find_key(question) or question.cache_key
+            self._write(fingerprint, question, result)
+        self._sync_text_view()
+
+    def import_answers(self, entries):
+        added = 0
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            for question, result in entries:
+                if self.find_key(question) is None:
+                    self._write(question.cache_key, question, result)
+                    added += 1
+        if added:
+            self._sync_text_view()
+        return added
+
+    def _write(self, fingerprint, question, result):
         self._conn.execute(
             "INSERT OR REPLACE INTO answers "
             "(fingerprint, stem, qtype, option_keys, option_texts, answer_text, "
@@ -186,8 +227,6 @@ class AnswerCache:
                 fingerprint,
             ),
         )
-        self._conn.commit()
-        self._sync_text_view()
 
     def stats(self) -> tuple[int, int]:
         """返回 (题目总数, 累计命中次数)。"""

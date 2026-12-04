@@ -13,6 +13,7 @@ import json
 
 from ..logger import Logger
 from .base import AnswerProvider, AnswerResult, Question, normalize
+from .usage import current_usage
 
 logger = Logger()
 
@@ -127,6 +128,9 @@ class AnthropicProvider(AnswerProvider):
                 "type": "image",
                 "source": {"type": "base64", "media_type": media_type, "data": data},
             })
+        usage = current_usage.get()
+        if usage:
+            usage.requests += 1
         try:
             response = await self._client.messages.create(
                 model=self.model,
@@ -151,9 +155,15 @@ class AnthropicProvider(AnswerProvider):
             logger.error(f"AI 服务返回错误 {exc.status_code}：{Logger.summarize(exc)}")
             return AnswerResult()
         except a.APIConnectionError as exc:
+            if usage and isinstance(exc, a.APITimeoutError):
+                usage.timeouts += 1
             logger.error(f"AI 网络连接失败：{Logger.summarize(exc)}")
             return AnswerResult()
 
+        if usage and getattr(response, "usage", None):
+            counters = response.usage
+            usage.add_tokens(sum(getattr(counters, field, 0) or 0 for field in
+                                 ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
         # 安全分类器可能拒答，此时 content 里没有可用 JSON
         if response.stop_reason == "refusal":
             logger.warn("AI 拒绝作答本题，已跳过。")
@@ -214,14 +224,22 @@ class OpenAICompatProvider(AnswerProvider):
             "response_format": {"type": "json_object"},
             "temperature": 0.2,
         }
+        usage = current_usage.get()
+        if usage:
+            usage.requests += 1
         try:
             resp = await self._client.post("/chat/completions", json=body)
             resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
+            data = resp.json()
+            if usage and isinstance(data.get("usage"), dict):
+                usage.add_tokens(data["usage"].get("total_tokens"))
+            content = data["choices"][0]["message"]["content"]
             return _to_result(json.loads(content), "ai")
         except httpx.HTTPStatusError as exc:
             logger.error(f"AI 服务返回 {exc.response.status_code}：{exc.response.text[:120]}")
         except httpx.RequestError as exc:
+            if usage and isinstance(exc, httpx.TimeoutException):
+                usage.timeouts += 1
             logger.error(f"AI 网络请求失败：{Logger.summarize(exc)}")
         except (KeyError, IndexError, json.JSONDecodeError) as exc:
             logger.warn(f"AI 返回结构异常：{Logger.summarize(exc)}")
@@ -268,6 +286,13 @@ def build_provider(config) -> AnswerProvider | None:
 
 def match_option(result: AnswerResult, question: Question) -> list[str]:
     """完整匹配答案；不能用丢失选项后的残缺答案作答。"""
+    matched = _match_option(result, question)
+    if not matched and not result.empty and (usage := current_usage.get()):
+        usage.unmatched += 1
+    return matched
+
+
+def _match_option(result: AnswerResult, question: Question) -> list[str]:
     valid = {opt.key.upper(): opt for opt in question.options}
     keys = list(dict.fromkeys(k.strip().upper() for k in result.option_keys))
     if any(k not in valid for k in keys) or question.qtype != "multiple" and len(keys) != 1:

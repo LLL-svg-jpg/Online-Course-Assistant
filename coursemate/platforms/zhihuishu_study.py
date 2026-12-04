@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, urlparse
 from playwright.async_api import Error as PlaywrightError
 
 from ..answer.ai import match_option
-from ..answer.base import AnswerResult, Option, Question
+from ..answer.base import AnswerResult, Option, Question, visual_identity
+from ..learning_resources import media_status
 from ..logger import Logger
 from ..zhihuishu_knowledge import KnowledgeFeedback
 from ..zhihuishu_assessment import open_practice, question_text, question_image, image_text
@@ -98,7 +99,8 @@ class ZhihuishuStudyAdapter(ZhihuishuAdapter):
                 "ns => ns.map(n=>n.textContent.trim()).find(Boolean) || ''")
             if not name:
                 name = await asyncio.wait_for(title, 20)
-            if not await self.list_lessons(page):
+            self._opening_lessons = await self.list_lessons(page)
+            if not self._opening_lessons:
                 logger.error("已读到课名，但新版目录尚未加载或当前账号无可学习内容，未以空目录当成已适配。")
                 return "打开失败"
             self.course_url = page.url
@@ -183,7 +185,7 @@ class ZhihuishuStudyAdapter(ZhihuishuAdapter):
                 or await self.detect_question(page) or await self.detect_captcha(page)):
             return False
         video = page.locator('video').first
-        if not await video.count() or not await video.evaluate('v=>v.paused && !v.ended && !v.__coursemateManualHold'):
+        if not await video.count() or not await video.evaluate('v=>v.paused && !v.error && !v.ended && !v.__coursemateManualHold'):
             return False
         for selector in ('#playButton', '.vjs-big-play-button', '.vjs-play-control'):
             button = page.locator(selector).first
@@ -234,7 +236,7 @@ class ZhihuishuStudyAdapter(ZhihuishuAdapter):
                 if await item.locator('.class-question-select.isSelect, .class-question-select.isRight').count():
                     selected.append(key)
             result.append(Question(stem, options, qtype=qtype, index=index, selected_keys=selected,
-                                   image_data_url=await question_image(row) if capture else ''))
+                                   visual_id=await visual_identity(row), image_data_url=await question_image(row) if capture else ''))
         return result
 
     async def process_lesson_knowledge(self, page, lesson, provider, should_stop, cache=None, config=None):
@@ -398,7 +400,8 @@ class ZhihuishuStudyAdapter(ZhihuishuAdapter):
             self._resource_running = video
             try:
                 if video:
-                    await page.locator('video').first.wait_for(state='visible', timeout=20000)
+                    media = page.locator('video').first
+                    await media.wait_for(state='visible', timeout=20000)
                 elif not await self._read_resource_document(page, should_stop):
                     return 'unconfirmed'
                 waited, ended_wait = 0, 0
@@ -415,9 +418,14 @@ class ZhihuishuStudyAdapter(ZhihuishuAdapter):
                     if latest[index]['finished']:
                         break
                     if video:
-                        await self.ensure_playing(page)
-                        if await page.locator('video').first.evaluate('v=>v.ended'):
+                        ended, error = await media_status(media)
+                        if error:
+                            logger.warn(f"必学资源《{resource['name']}》无法播放（浏览器错误码 {error}），本节待处理。")
+                            return 'unconfirmed'
+                        if ended:
                             ended_wait += 1
+                        else:
+                            await self.ensure_playing(page)
                     else:
                         ended_wait += 1
                     if ended_wait >= 15:

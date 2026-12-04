@@ -10,9 +10,13 @@ from .zhihuishu_readers import read_pdf
 
 async def play_media(frame):
     return await frame.locator('video:visible,audio').evaluate_all("""async ns=>{
-        const v=ns[0];if(!v||v.ended||!v.paused||v.__coursemateManualHold)return false;
+        const v=ns[0];if(!v||v.error||v.ended||!v.paused||v.__coursemateManualHold)return false;
         try{await v.play();return !v.paused}catch{return false}
     }""")
+
+
+async def media_status(media):
+    return await media.evaluate_all("ns=>[ns[0]?.ended ?? false, ns[0]?.error?.code ?? 0]")
 
 
 async def tune_media(frame,speed,mute):
@@ -57,7 +61,11 @@ async def read_surface(frame,should_stop):
             if await media.count():
                 for _ in range(3*3600):
                     if should_stop():return False
-                    if await media.first.evaluate('v=>v.ended'):break
+                    ended,error=await media_status(media)
+                    if error:
+                        logger.warn(f'课件中的媒体无法播放（浏览器错误码 {error}）。')
+                        return False
+                    if ended:break
                     await play_media(active)
                     await asyncio.sleep(1)
                 else:return False

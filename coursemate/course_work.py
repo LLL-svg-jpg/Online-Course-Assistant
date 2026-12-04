@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import Error
 
 from .answer.ai import match_option
-from .answer.base import AnswerResult, Option, Question, normalize
+from .answer.base import AnswerResult, Option, Question, normalize, visual_identity
 from .learning_resources import ready_images
 from .logger import Logger
 from .zhihuishu_assessment import blank_values, question_image, question_scope, question_text
@@ -99,12 +99,15 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
                 continue
             if q.qtype == 'unknown' or not q.stem:
                 return False
-            answer = cache.get(q) if cache is not None else None
-            if answer is None and provider is not None:
-                scope=await question_scope(row)
+            scope=await question_scope(row)
+            if q.image_identity or provider is not None:
                 if not await ready_images(scope,should_stop):
                     logger.warn('作业题图尚未完整加载，保留题目，不调用AI。')
                     return False
+                if q.image_identity:
+                    q.visual_id = await visual_identity(scope)
+            answer = cache.get(q) if cache is not None else None
+            if answer is None and provider is not None:
                 q.image_data_url=await question_image(scope)
                 answer = await provider.solve(q)
             if should_stop() or not isinstance(answer,AnswerResult) or answer.empty:
@@ -160,7 +163,10 @@ async def cache_work_feedback(page,cache,questions=()):
         text=(await answer.inner_text()).strip()
         q=await read_work_question(row,layout,capture=False)
         if not q.options:
-            q=next((item for item in questions if normalize(item.stem)==normalize(q.stem)),q)
+            matches = [item for item in questions if normalize(item.stem) == normalize(q.stem)
+                       and item.qtype == q.qtype and item.image_identity == q.image_identity]
+            if len(matches) == 1:
+                q = matches[0]
         if not q.is_choice:continue
         if q.qtype=='judge':
             aliases={'对':'true','正确':'true','√':'true','错':'false','错误':'false','×':'false'}
@@ -262,7 +268,7 @@ async def read_work_question(row,layout,index=0,capture=True):
             labels=await control.locator('option, li[data]').all_inner_texts()
             if labels:stem+=f'\n第{i+1}项可选文字：'+ '；'.join(labels)
     return Question(stem,options,qtype=qtype,context='chapter',index=index,selected_keys=selected,
-                    image_data_url=await question_image(row) if capture else '')
+                    visual_id=await visual_identity(await question_scope(row)), image_data_url=await question_image(row) if capture else '')
 
 
 async def option_selected(node,row):

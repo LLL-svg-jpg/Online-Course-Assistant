@@ -221,9 +221,23 @@ async def study_course(
 
     await adapter.prepare_page(page)
 
-    lessons = await adapter.list_lessons(page)
+    unconfirmed = {item.key: item.title for item in getattr(adapter, "_opening_lessons", ())
+                   if confirm_progress and not item.finished}
+
+    async def read_lessons():
+        current = await adapter.list_lessons(page)
+        if confirm_progress:
+            # SPA 重绘时目录可能少几行，只有平台明确确认后才移除已知的未完成项。
+            for item in current:
+                if item.finished:
+                    unconfirmed.pop(item.key, None)
+                else:
+                    unconfirmed[item.key] = item.title
+        return current
+
+    lessons = await read_lessons()
     if confirm_progress:
-        lessons = await adapter.list_lessons(page)
+        lessons = await read_lessons()
     if not lessons:
         logger.warn("未能读取到章节列表。", shift=True)
         # 光说"读不到"没法排查，把页面真实结构导出来，问题才从猜变成看
@@ -243,8 +257,8 @@ async def study_course(
         return True
 
     pending = [ls for ls in lessons if not ls.finished]
-    logger.info(f"共 {len(lessons)} 节，其中 {len(pending)} 节待完成。")
-    if not pending:
+    logger.info(f"当前目录显示 {len(lessons)} 节，其中 {len(pending)} 节待完成。")
+    if not pending and not unconfirmed:
         logger.info("所有小节均已标记完成，无需重复播放。")
 
     knowledge_handler = getattr(adapter, "process_lesson_knowledge", None)
@@ -277,6 +291,10 @@ async def study_course(
     if lessons[index].finished:
         index = next((i for i, item in enumerate(lessons) if not item.finished), index)
 
+    prior_chapters = set()
+    if confirm_progress and getattr(adapter, "revisit_prior_chapters", False):
+        prior_chapters = {item.key for item in lessons[:index] if not item.finished}
+
     # 起点之前的已完成视频也可能留下未做知识点，先补查再继续原学习位置。
     if config.answer_enabled and provider is not None and knowledge_handler is not None:
         for lesson in lessons[:index]:
@@ -291,6 +309,7 @@ async def study_course(
                 knowledge_complete = result and knowledge_complete
 
     attempts: dict[str, int] = {}
+    retryable = ("video", "audio", "ppt", "pdf")
     while True:
         if should_stop():
             raise StopRequested
@@ -299,11 +318,12 @@ async def study_course(
             logger.info(f"每日学习 [{title}]：{plan.pause_reason()}，未将剩余课件记为完成。")
             return True
         # 每一轮重读目录，既拿到最新完成状态，也避免平台重绘后的旧节点。
-        lessons = await adapter.list_lessons(page)
+        lessons = await read_lessons()
         if should_stop():
             raise StopRequested
         manual = getattr(adapter, "_manual_lesson_key", "")
         if manual:
+            prior_chapters.clear()
             moved_to = next((i for i, item in enumerate(lessons) if item.key == manual), None)
             if moved_to is not None:
                 index = moved_to
@@ -327,11 +347,12 @@ async def study_course(
             if not confirm_progress:
                 break
             index = next((i for i, item in enumerate(lessons)
-                          if item.kind in ("video", "ppt", "pdf") and not item.finished
-                          and attempts.get(item.key, 0) < 3), len(lessons))
+                          if not item.finished and (item.key in prior_chapters
+                              or item.kind in retryable and attempts.get(item.key, 0) < 3)), len(lessons))
             if index >= len(lessons):
                 break
         lesson = lessons[index]
+        prior_chapters.discard(lesson.key)
         if lesson.finished:
             if config.answer_enabled and provider is not None and knowledge_handler is not None:
                 result = await check_knowledge(lesson)
@@ -340,6 +361,10 @@ async def study_course(
                 if result is None:
                     continue
                 knowledge_complete = result and knowledge_complete
+            index += 1
+            continue
+        if lesson.kind == "manual":
+            logger.warn(f"《{lesson.title}》需要在平台手动处理，尚未确认完成。")
             index += 1
             continue
 
@@ -358,7 +383,8 @@ async def study_course(
             logger.info(f"每日学习 [{title}]：{plan.pause_reason()}，先暂停本课程。")
             return True
         if reason == "switched":
-            lessons = await adapter.list_lessons(page)
+            prior_chapters.clear()
+            lessons = await read_lessons()
             active_key = await adapter.active_lesson_key(page)
             moved_to = next((i for i, item in enumerate(lessons)
                              if item.key == active_key), None)
@@ -380,9 +406,11 @@ async def study_course(
             )
             return False
         if reason == "finished" and confirm_progress:
-            if not await adapter.confirm_lesson_completion(page, lesson):
+            if await adapter.confirm_lesson_completion(page, lesson):
+                unconfirmed.pop(lesson.key, None)
+            else:
                 reason = "unconfirmed"
-        if (confirm_progress and lesson.kind in ("video", "ppt", "pdf")
+        if (confirm_progress and lesson.kind in retryable
                 and reason in ("unconfirmed", "skipped", "timeout")):
             attempts[lesson.key] = attempts.get(lesson.key, 0) + 1
             if attempts[lesson.key] < 3:
@@ -431,11 +459,14 @@ async def study_course(
         return False
 
     if confirm_progress:
-        remaining = [item for item in await adapter.list_lessons(page) if not item.finished]
-        if remaining:
-            logger.warn(f"《{title}》本轮结束，目录仍有 {len(remaining)} 节未达 100%，请查看日志。", shift=True)
-            for item in remaining:
-                logger.warn(f"未完成：《{item.title}》")
+        visible_keys = {item.key for item in await read_lessons()}
+        if unconfirmed:
+            logger.warn(f"《{title}》本轮结束，仍有 {len(unconfirmed)} 节未确认完成。", shift=True)
+            for key, name in unconfirmed.items():
+                if key in visible_keys:
+                    logger.warn(f"未完成：《{name}》")
+                else:
+                    logger.warn(f"本次目录未返回《{name}》，完成状态待核对。")
             logger.info("已记录未完成课件，继续处理下一个任务地址。")
             return False
         else:
@@ -522,7 +553,8 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                     continue
                 adapter.task_url = url
                 account = config.accounts.get(item.get("account_id", "default"))
-                if account is None or (account["platform"] and account["platform"] != adapter.name):
+                if account is None or (account["platform"] and account["platform"] not in
+                                       (adapter.name, adapter.name.split("（", 1)[0])):
                     logger.warn(f"第 {address_number} 个地址的账号不存在或平台不匹配，已跳过。", shift=True)
                     completed = False
                     continue
@@ -758,6 +790,18 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
 
 
 async def run(config: Config, should_stop=_noop_stop) -> bool:
+    from .answer.usage import RunUsage, current_usage
+
+    usage = RunUsage()
+    token = current_usage.set(usage)
+    try:
+        return await _run_plan(config, should_stop)
+    finally:
+        current_usage.reset(token)
+        logger.info(usage.summary(), shift=True)
+
+
+async def _run_plan(config: Config, should_stop) -> bool:
     if not (getattr(config, "zhihuishu_daily_enabled", False)
             or getattr(config, "zhihuishu_questions_enabled", False)
             or getattr(config, "zhihuishu_answers_enabled", False)):

@@ -19,7 +19,7 @@ import json
 
 from playwright.async_api import BrowserContext, Error, Frame, Page, TimeoutError as PlaywrightTimeoutError
 
-from ..answer.base import AnswerResult, Option, Question
+from ..answer.base import AnswerResult, Option, Question, visual_identity
 from ..logger import Logger
 from .base import Lesson, PlatformAdapter, register
 
@@ -32,6 +32,7 @@ class ChaoxingAdapter(PlatformAdapter):
     login_url = "https://passport2.chaoxing.com/login"
     video_in_iframe = True
     confirm_catalog_progress = True
+    revisit_prior_chapters = True
 
     CATALOG_SEL = ".posCatalog_select"
     CATALOG_NAME_SEL = ".posCatalog_name"
@@ -116,10 +117,15 @@ class ChaoxingAdapter(PlatformAdapter):
 
     async def _catalog_item_completed(self,node):
         return await node.evaluate('''(n,completed)=>{
-            const pending=n.querySelector(n.matches('.chapter_item')?'.knowledgeJobCount':'.jobUnfinishCount');
-            if(pending)return String(pending.value??pending.getAttribute('value')??'').trim()==='0';
+            const counts=Array.from(n.querySelectorAll('.knowledgeJobCount,.jobUnfinishCount'),
+                item=>String(item.value??item.getAttribute('value')??'').trim());
+            for(const item of n.querySelectorAll('.catalog_points_yi')){
+                const value=item.textContent.trim();
+                if(/^[0-9]+$/.test(value))counts.push(value);
+            }
+            if(counts.length)return counts.every(value=>value==='0');
             return !!n.querySelector(completed);
-        }''',self.COMPLETED_SEL)
+        }''',self.COMPLETED_SEL+', .icon_completed, .catalog-complete')
 
     async def confirm_lesson_completion(self,page,lesson):
         return await self.chapter_completed(page,lesson)
@@ -131,7 +137,7 @@ class ChaoxingAdapter(PlatformAdapter):
         frame=self._resource_frame
         if await play_media(frame):return True
         media=frame.locator('video:visible,audio').first
-        if not await media.count() or not await media.evaluate('v=>v.paused&&!v.ended&&!v.__coursemateManualHold'):return False
+        if not await media.count() or not await media.evaluate('v=>v.paused&&!v.error&&!v.ended&&!v.__coursemateManualHold'):return False
         try:
             if await media.is_visible():
                 await media.hover(timeout=2000)
@@ -414,7 +420,7 @@ class ChaoxingAdapter(PlatformAdapter):
                     if not key or key in seen or not title:continue
                     seen.add(key)
                     box=handle.locator('xpath=ancestor-or-self::*[contains(@class,"chapter_item") or contains(@class,"catalog-item") or contains(@class,"posCatalog") or self::li][1]')
-                    finished=bool(await box.locator('.icon_Completed,.icon_completed,.catalog-complete,.icon_yiwanc').count()) if await box.count() else False
+                    finished=bool(await box.count()) and await self._catalog_item_completed(box)
                     lessons.append(Lesson(title,handle,finished,key,'knowledge'))
                     continue
                 item_id = await handle.get_attribute("id") or ""
@@ -593,7 +599,8 @@ class ChaoxingAdapter(PlatformAdapter):
             qtype = "judge" if len(options) == 2 and {o.text for o in options} <= {
                 "正确", "错误", "对", "错"
             } else ("multiple" if "多选" in stem[:24] or await frame.locator('.ans-videoquiz-opt input[type="checkbox"]').count() else "single")
-            return [Question(stem=stem, options=options, qtype=qtype)]
+            scope = frame.locator(self.QUIZ_TITLE_SEL + ", " + self.QUIZ_OPTION_SEL)
+            return [Question(stem=stem, visual_id=await visual_identity(scope), options=options, qtype=qtype)]
         except Exception as exc:
             logger.debug(f"提取超星弹题失败：{Logger.summarize(exc)}")
             return []
@@ -641,7 +648,7 @@ class ChaoxingAdapter(PlatformAdapter):
                 questions.append(Question(
                     stem=stem or f"章节测验第 {index + 1} 题",
                     options=options, qtype=qtype, context="chapter",
-                    index=index, image_data_url=image_data_url,
+                    visual_id=await visual_identity(row), index=index, image_data_url=image_data_url,
                     selected_keys=selected_keys,
                 ))
             except Exception as exc:
