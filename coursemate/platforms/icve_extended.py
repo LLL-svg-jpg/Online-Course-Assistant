@@ -6,7 +6,7 @@ import re
 from urllib.parse import parse_qs,urlsplit
 
 from ..course_work import open_work,run_work,work_kind
-from ..learning_resources import play_media,read_surface,tune_media
+from ..learning_resources import media_status,play_media,read_surface,tune_media
 from ..logger import Logger
 from .base import Lesson,register
 from .icve import IcveAdapter
@@ -17,7 +17,7 @@ logger=Logger()
 def mode_for(url):
     p=urlsplit(url);host=p.hostname or '';path=p.path.rstrip('/')
     if work_kind(url) and (host=='icve.com.cn' or host.endswith('.icve.com.cn')):return 'work'
-    if host=='ai.icve.com.cn' and re.fullmatch(r'/excellent-study(?:/[^/?#]+)*',path):return 'ai'
+    if host=='ai.icve.com.cn' and re.fullmatch(r'/(?:moocCourse/)?excellent-study(?:/[^/?#]+)*',path):return 'ai'
     if host in ('mooc.icve.com.cn','course.icve.com.cn'):
         if path=='/learnspace/learn/learn/templateeight/index.action':return 'mooc'
         if path=='/study/courseLearn/resourcesStudy.html':return 'mooc-old'
@@ -66,6 +66,8 @@ class IcveExtendedAdapter(IcveAdapter):
 
     async def open_course(self,page,url):
         self.mode=mode_for(url)
+        self._selected=''
+        self._frame=None
         class_name=''
         if self.mode=='fast-class':
             class_name=await self._open_class(page,url)
@@ -103,11 +105,15 @@ class IcveExtendedAdapter(IcveAdapter):
             else:
                 course=class_name or (await page.title()).strip()
                 if course in ('','智慧职教','智慧学习中心','MOOC学院','课程学习','智慧职教MOOC学院'):
-                    try:course=await asyncio.wait_for(asyncio.shield(title),15)
-                    except asyncio.TimeoutError:
-                        logger.warn('已识别学习端，但没有取得具体课程名，请提供完整课程目录地址。')
-                        return '打开失败'
-            lessons=await self.list_lessons(page)
+                    if (self.mode=='fast' and urlsplit(page.url).path.rstrip('/')=='/study/studentFast/courseware'
+                            and await page.locator('.guide,.teach').count()):
+                        course='课堂课件'
+                    else:
+                        try:course=await asyncio.wait_for(asyncio.shield(title),15)
+                        except asyncio.TimeoutError:
+                            logger.warn('已识别学习端，但没有取得具体课程名，请提供完整课程目录地址。')
+                            return '打开失败'
+            lessons=await self._wait_resource_catalog(page) if self.mode=='resource' else await self.list_lessons(page)
             if not lessons:
                 logger.warn('已识别课程页面，但没有读取到可学习资源，保留页面。')
                 return '打开失败'
@@ -115,6 +121,14 @@ class IcveExtendedAdapter(IcveAdapter):
         finally:
             page.remove_listener('response',receive)
             if not title.done():title.cancel()
+
+    async def _wait_resource_catalog(self,page,should_stop=lambda:False):
+        for _ in range(50):
+            if should_stop():return []
+            lessons=await self.list_lessons(page)
+            if lessons:return lessons
+            await asyncio.sleep(.3)
+        return []
 
     async def _prepare_catalog(self,page):
         if self.mode not in ('ai','mooc') and not self._catalog:
@@ -131,7 +145,8 @@ class IcveExtendedAdapter(IcveAdapter):
             menu=page.locator('#olTempleteCellModul:visible')
             if await menu.count() and not await page.locator('li.np-section-level-3').count():
                 await menu.click(timeout=3000)
-        elif self.mode=='resource' and await page.locator('.listItem').count():
+        elif self.mode=='resource':
+            await page.locator('.listItem').first.wait_for(state='attached',timeout=15000)
             menu=page.locator('.kejianList')
             if await menu.count() and not await menu.is_visible():
                 toggle=page.locator('.courseBtn div.customBtn').filter(has_text='课件目录')
@@ -196,7 +211,10 @@ class IcveExtendedAdapter(IcveAdapter):
             for index,node in enumerate(await nodes.all()):
                 rows.append(dict(key=await node.get_attribute('id') or 'activity:'+str(index),title=' '.join((await node.inner_text()).split()),index=index))
             if not rows:
-                if await page.locator('.guide,.teach').count():rows=[dict(key=parse_qs(urlsplit(page.url).query).get('activityId',[''])[0],title=(await page.title()).strip(),url=page.url,index=0)]
+                if (urlsplit(page.url).path.rstrip('/')=='/study/studentFast/courseware'
+                        and await page.locator('.guide,.teach').count()):
+                    key=parse_qs(urlsplit(page.url).query).get('activityId',[''])[0] or page.url
+                    rows=[dict(key=key,title=(await page.title()).strip() or '课堂课件',url=page.url,index=0)]
         if any(not x['key'] or not x['title'] for x in rows):return []
         self._catalog=rows
         return [Lesson(x['title'],x,x.get('finished',False) or x['key'] in self._viewed,x['key'],'knowledge') for x in rows]
@@ -224,7 +242,7 @@ class IcveExtendedAdapter(IcveAdapter):
                 target=node.locator('a[href],[onclick]')
                 if await target.count()==1:node=target
         elif self.mode=='resource':node=page.locator('.fList .fwi').nth(lesson.handle['index'])
-        elif self.mode=='fast':node=page.locator('.classroom_activities .active_list').nth(lesson.handle['index'])
+        elif self.mode=='fast' and not lesson.handle.get('url'):node=page.locator('.classroom_activities .active_list').nth(lesson.handle['index'])
         else:node=None
         if node is not None and await self.active_lesson_key(page)!=lesson.key:
             await node.click(timeout=5000)
@@ -233,6 +251,9 @@ class IcveExtendedAdapter(IcveAdapter):
         self._selected=lesson.key
         for _ in range(150):
             for frame in page.frames:
+                if self.mode=='resource' and work_kind(frame.url)=='review':
+                    self._frame=frame
+                    return True
                 if await frame.locator('video,audio,.FilePreview,.docBox,#viewerContainer,.ql-editor,.shiti,.q_content,.content-item,.subjectDet').count():
                     self._frame=frame
                     return True
@@ -245,6 +266,9 @@ class IcveExtendedAdapter(IcveAdapter):
             return 'unconfirmed'
         if should_stop() or not await self.enter_lesson(page,lesson):return 'unconfirmed'
         frame=self._frame
+        if self.mode=='resource' and work_kind(frame.url)=='review':
+            logger.info('资源库测验解析页需要人工核对，继续后续课件。')
+            return 'skipped'
         if await frame.locator('.shiti').count() and not await frame.locator('.content-item,.subjectDet,.q_content').count():
             button=frame.locator('.shiti .btn_dt').filter(has_text=re.compile(r'^(开始答题|再次答题)$'))
             if await button.count()!=1 or not await open_work(page,button,config,provider,cache if config.answer_cache else None,should_stop,clock=clock):return 'unconfirmed'
@@ -259,11 +283,16 @@ class IcveExtendedAdapter(IcveAdapter):
         elif await frame.locator('.content-item,.subjectDet,.q_content').count():
             if not await run_work(page,config,provider,cache if config.answer_cache else None,should_stop,clock=clock):return 'unconfirmed'
         elif await frame.locator('video,audio').count():
+            media=frame.locator('video,audio')
             for _ in range(3*3600):
                 if should_stop():return 'unconfirmed'
                 if config.limit_max_minutes and clock.reached(config.limit_max_minutes):return 'limit'
                 if self.mode in ('ai','mooc','mooc-old') and await self.active_lesson_key(page)!=lesson.key:return 'switched'
-                if await frame.locator('video,audio').first.evaluate('v=>v.ended'):break
+                ended,error=await media_status(media)
+                if error:
+                    logger.warn(f'智慧职教课件媒体无法播放（浏览器错误码 {error}）。')
+                    return 'unconfirmed'
+                if ended:break
                 if not await self.detect_question(page) and not await self.detect_captcha(page):await play_media(frame)
                 await asyncio.sleep(.5)
             else:return 'unconfirmed'
@@ -282,7 +311,7 @@ class IcveExtendedAdapter(IcveAdapter):
         if self.mode=='resource':
             for _ in range(3):
                 await page.goto(self._catalog_url,wait_until='domcontentloaded',timeout=45000)
-                if any(x.key==lesson.key and x.finished for x in await self.list_lessons(page)):return 'finished'
+                if any(x.key==lesson.key and x.finished for x in await self._wait_resource_catalog(page,should_stop)):return 'finished'
                 if should_stop():return 'unconfirmed'
                 await asyncio.sleep(2)
             return 'unconfirmed'

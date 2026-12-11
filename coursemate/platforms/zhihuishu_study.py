@@ -236,7 +236,7 @@ class ZhihuishuStudyAdapter(ZhihuishuAdapter):
                 if await item.locator('.class-question-select.isSelect, .class-question-select.isRight').count():
                     selected.append(key)
             result.append(Question(stem, options, qtype=qtype, index=index, selected_keys=selected,
-                                   visual_id=await visual_identity(row), image_data_url=await question_image(row) if capture else ''))
+                                   visual_id=await visual_identity(row), image_data_url=(await question_image(row) or '') if capture else ''))
         return result
 
     async def process_lesson_knowledge(self, page, lesson, provider, should_stop, cache=None, config=None):

@@ -158,7 +158,12 @@ class ChaoxingAdapter(PlatformAdapter):
 
     @classmethod
     def match(cls, url: str) -> bool:
-        return "chaoxing.com" in url or "edu.cn/mycourse" in url
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        return parsed.scheme in ("http", "https") and (
+            host == "chaoxing.com" or host.endswith(".chaoxing.com")
+            or host.endswith(".edu.cn") and (parsed.path == "/mycourse" or parsed.path.startswith("/mycourse/"))
+        )
 
     # ---------- frame 定位 ----------
 
@@ -325,13 +330,19 @@ class ChaoxingAdapter(PlatformAdapter):
                 return
 
     async def open_course(self, page: Page, url: str) -> str:
-        from ..chaoxing_tasks import reading_url
-        self._reading=reading_url(url);self._read_done=False
+        from ..chaoxing_tasks import points_list_url, reading_url
+        self._reading=reading_url(url) or points_list_url(url);self._read_done=False
         self._manual_lesson_key=''
         self.confirm_catalog_progress=not self._reading
         if not self._reading:await self._watch_manual_lessons(page)
-        await page.goto(url, wait_until="commit")
+        response=await page.goto(url, wait_until="commit")
+        if self._reading and response is not None and response.status >= 400:
+            logger.warn(f'阅读入口返回 HTTP {response.status}，未确认正文。')
+            return '打开失败'
         await page.wait_for_timeout(2000)
+        if points_list_url(page.url):
+            self._read_title='学习通积分课'
+            return self._read_title
         path=urlparse(page.url).path.rstrip('/')
         home_title=''
         if path.endswith('/mycourse/stu'):

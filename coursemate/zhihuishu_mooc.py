@@ -109,7 +109,7 @@ async def extract_questions(page, capture=False) -> list[Question]:
             if await node.locator(".class-question-select.isSelect").count():
                 selected.append(key)
         questions.append(Question(stem, options, qtype=qtype, index=index, selected_keys=selected,
-                                  visual_id=await visual_identity(row), image_data_url=await question_image(row) if capture else ''))
+                                  visual_id=await visual_identity(row), image_data_url=(await question_image(row) or '') if capture else ''))
     return questions
 
 

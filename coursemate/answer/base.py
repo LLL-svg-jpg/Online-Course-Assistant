@@ -24,8 +24,8 @@ JUDGEMENT_TEXT = {"对":"对", "正确":"对", "√":"对", "true":"对",
                   "错":"错", "错误":"错", "×":"错", "false":"错"}
 
 
-def _stem(text):
-    return normalize(_TYPE_LABEL.sub("", _NUMBER_LABEL.sub("", text)))
+def question_stem(text, *, case_sensitive=True):
+    return normalize(_TYPE_LABEL.sub("", _NUMBER_LABEL.sub("", text)), case_sensitive=case_sensitive)
 
 
 async def visual_identity(scope):
@@ -50,7 +50,7 @@ async def visual_identity(scope):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest() if parts else ""
 
 
-def normalize(text: str) -> str:
+def normalize(text: str, *, case_sensitive: bool = False) -> str:
     """归一化文本，用于缓存键和选项匹配。
 
     去除空白差异、全角半角标点差异，避免同一道题因为渲染差异反复调用 AI。
@@ -60,7 +60,8 @@ def normalize(text: str) -> str:
     text = _WS.sub(" ", text).strip()
     trans = str.maketrans("（）［］｛｝，。；：？！“”‘’", "()[]{},.;:?!\"\"''")
     text = text.translate(trans)
-    return text.strip().lower()
+    text = text.strip()
+    return text if case_sensitive else text.lower()
 
 
 @dataclass
@@ -95,22 +96,30 @@ class Question:
             return self.visual_id
         return hashlib.sha256(self.image_data_url.encode()).hexdigest() if self.image_data_url else ""
 
-    def option_identity(self, text: str) -> str:
-        text = normalize(text)
-        return JUDGEMENT_TEXT.get(text, text) if self.qtype == "judge" else text
+    def option_identity(self, text: str, *, case_sensitive: bool = True) -> str:
+        text = normalize(text, case_sensitive=case_sensitive)
+        return JUDGEMENT_TEXT.get(text.lower(), text) if self.qtype == "judge" else text
 
     @property
     def cache_key(self) -> str:
-        texts = [self.option_identity(o.text) for o in self.options]
+        return self._cache_key("v3", case_sensitive=True)
+
+    @property
+    def previous_cache_key(self) -> str:
+        return self._cache_key("v2", case_sensitive=False)
+
+    def _cache_key(self, version: str, *, case_sensitive: bool) -> str:
+        texts = [self.option_identity(o.text, case_sensitive=case_sensitive) for o in self.options]
         image = self.image_identity
         options = [(o.key, t) for o, t in zip(self.options, texts)] if image else sorted(texts)
-        data = [_stem(self.stem), self.qtype, options, image]
-        return "v2:" + hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
+        data = [question_stem(self.stem, case_sensitive=case_sensitive), self.qtype, options, image]
+        return version + ":" + hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
 
     @property
     def fingerprint(self) -> str:
         """页面回读还须核对选项顺序，避免切题后沿用原来的字母。"""
-        data = [_stem(self.stem), self.qtype, [(o.key, normalize(o.text)) for o in self.options], self.image_identity]
+        data = [question_stem(self.stem), self.qtype,
+                [(o.key, self.option_identity(o.text)) for o in self.options], self.image_identity]
         return hashlib.sha256(json.dumps(data).encode()).hexdigest()[:32]
 
     @property

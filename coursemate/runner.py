@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from urllib.parse import urlparse
 
-from playwright.async_api import BrowserContext, Page, async_playwright
+from playwright.async_api import BrowserContext, Error as PlaywrightError, Page, async_playwright
 
 from .answer.ai import build_provider
 from .answer.base import AnswerProvider
@@ -590,18 +590,39 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                     continue
                 # 账号填充、协议勾选及可能出现的人工安全验证完成后再开始计时。
                 clock.reset()
-                if work_kind(url):
-                    await page.goto(url,wait_until='domcontentloaded',timeout=45000)
-                    processed=await watch_address(run_work(page,config,provider,cache if config.answer_cache else None,should_stop),None,should_stop)
+                work = work_kind(url)
+                kind = assessment_kind(url)
+                legacy_work = is_work_url(url) or is_work_list_url(url)
+                if work or kind or (legacy_work and config.answer_enabled):
+                    try:
+                        response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    except PlaywrightError as exc:
+                        if should_stop():
+                            raise StopRequested from exc
+                        logger.warn(f"第 {address_number} 个任务地址打开失败，已继续下一地址。")
+                        completed = False
+                        retain_failure_page = True
+                        continue
+                    if response is not None and response.status >= 400:
+                        logger.warn(f"第 {address_number} 个任务地址返回 HTTP {response.status}，已继续下一地址。")
+                        completed = False
+                        retain_failure_page = True
+                        retained_contexts.add(context)
+                        page = None
+                        continue
+                if work:
+                    if work == 'exam-preview' and work_kind(page.url) != work:
+                        logger.warn('整卷预览入口未打开预览页面，保留页面供核对。')
+                        processed = False
+                    else:
+                        processed=await watch_address(run_work(page,config,provider,cache if config.answer_cache else None,should_stop),None,should_stop)
                     studied_any=studied_any or processed
                     completed=completed and processed
                     retain_failure_page=True
                     retained_contexts.add(context)
                     page=None
                     continue
-                kind = assessment_kind(url)
                 if kind:
-                    await page.goto(url, wait_until='domcontentloaded', timeout=45000)
                     handler = run_mastery_panel if kind == 'panel' else run_assessment
                     if not await watch_address(handler(
                         page, config, provider, cache if config.answer_cache else None, should_stop
@@ -613,12 +634,11 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                     retained_contexts.add(context)
                     page = None
                     continue
-                if is_work_url(url) or is_work_list_url(url):
+                if legacy_work:
                     if not config.answer_enabled:
                         logger.warn("AI 答题未启用，智慧树测试/考试不自动处理。")
                         completed = False
                         continue
-                    await page.goto(url, wait_until="domcontentloaded")
                     if is_homework_url(url) or is_work_list_url(url):
                         processed = await watch_address(study_tests(
                             page, provider, cache, config.answer_cache, should_stop,

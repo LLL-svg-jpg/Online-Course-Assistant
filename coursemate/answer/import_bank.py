@@ -175,16 +175,17 @@ def parse_row(row, mapping):
         if not result.text or options:
             raise ValueError("请核对文字答案和题型")
     else:
-        if len(opts)<2 or len({normalize(o.text) for o in opts}) != len(opts):
+        if len(opts)<2 or len({normalize(o.text, case_sensitive=True) for o in opts}) != len(opts):
             raise ValueError("选项不足或重复")
         keys = []
         aliases = JUDGEMENT_TEXT
         for piece in _parts(raw):
-            exact = [k for k,v in options.items() if normalize(piece)==normalize(v)]
+            exact = [k for k,v in options.items()
+                     if normalize(piece, case_sensitive=True)==normalize(v, case_sensitive=True)]
             if not exact and qtype=="judge" and normalize(piece) in aliases:
                 exact = [k for k,v in options.items() if aliases.get(normalize(v))==aliases[normalize(piece)]]
             if not exact:
-                letters = re.sub(r"[\s,，、;；]+", "", piece.upper())
+                letters = re.sub(r"[\s,，、;；#]+", "", piece.upper())
                 if not letters or any(k not in options for k in letters):
                     raise ValueError("答案与选项无法对应")
                 exact = list(letters)

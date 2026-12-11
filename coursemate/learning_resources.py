@@ -5,7 +5,10 @@ from urllib.parse import parse_qs,urlsplit
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from .logger import Logger
 from .zhihuishu_readers import read_pdf
+
+logger = Logger()
 
 
 async def play_media(frame):
@@ -51,7 +54,12 @@ async def read_surface(frame,should_stop):
         slides=swiper.locator('.swiper-slide:not(.swiper-slide-duplicate)')
         count=await slides.count()
         if not count:return False
-        for index in range(count):
+        current=0
+        if count>1:
+            indices=await slides.evaluate_all("nodes => nodes.flatMap((n,i) => n.classList.contains('swiper-slide-active') ? [i] : [])")
+            if len(indices)!=1:return False
+            current=indices[0]
+        for index in range(current,count):
             if should_stop():return False
             active=slides.nth(index)
             if count>1 and 'swiper-slide-active' not in (await active.get_attribute('class') or '').split():

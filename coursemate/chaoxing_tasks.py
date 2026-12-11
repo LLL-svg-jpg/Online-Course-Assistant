@@ -10,29 +10,43 @@ from .learning_resources import media_status,read_surface,read_book_preview,read
 from .logger import Logger
 
 logger=Logger()
+POINTS_CARDS = '#recommend-knowledge li.list:visible, #knowledgeList li.list:visible'
+
+
+def points_list_url(url):
+    parsed = urlsplit(url)
+    host = parsed.hostname or ''
+    return (host == 'chaoxing.com' or host.endswith('.chaoxing.com')) and parsed.path.rstrip('/') in (
+        '/plaza', '/plaza/knowledge-all',
+    )
 
 
 def reading_url(url):
     parsed=urlsplit(url);host=parsed.hostname or ''
     if host=='noteyd.chaoxing.com' and re.fullmatch(r'/pc/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/?',parsed.path):return True
     return (host=='chaoxing.com' or host.endswith('.chaoxing.com')) and bool(
-        re.fullmatch(r'/(?:(?:mooc-ans/)?ztnodedetailcontroller/visitnodedetail|(?:mooc-ans/)?course/\d+\.html|mooc-ans/zt/portal(?:/[^/]+)?)/?',parsed.path))
+        re.fullmatch(r'/(?:(?:mooc-ans/)?(?:zt)?nodedetailcontroller/visitnodedetail|(?:mooc-ans/)?course/\d+\.html|mooc-ans/zt/portal(?:/[^/]+)?)/?',parsed.path))
 
 
 async def read_course(adapter,page,clock,config,should_stop):
     if should_stop():return 'unconfirmed'
+    if points_list_url(page.url):
+        return await read_points_list(adapter, page, clock, config, should_stop)
     note=urlsplit(page.url).hostname=='noteyd.chaoxing.com'
-    if not note and not urlsplit(page.url).path.rstrip('/').endswith('/ztnodedetailcontroller/visitnodedetail'):
+    if not note and not urlsplit(page.url).path.rstrip('/').endswith('nodedetailcontroller/visitnodedetail'):
         first=page.locator('.course_section .chapterText:visible').first
-        if not await first.count():first=page.locator('a[href*="/ztnodedetailcontroller/visitnodedetail"]:visible').first
+        if not await first.count():first=page.locator('a[href*="nodedetailcontroller/visitnodedetail"]:visible').first
         if not await first.count():return 'unconfirmed'
         await first.click(timeout=3000)
-        await page.wait_for_url('**/ztnodedetailcontroller/visitnodedetail**',timeout=15000)
+        await page.wait_for_url('**/*nodedetailcontroller/visitnodedetail**',timeout=15000)
     seen=set()
     while reading_url(page.url) and page.url not in seen:
         seen.add(page.url)
-        content=page.locator('#rftNoteContent' if note else 'body')
-        if not await content.count() or not (await content.inner_text()).strip():return 'unconfirmed'
+        content=page.locator('#rftNoteContent' if note else '#contentDescriptionBox .ans-cc, #contentDescriptionBox:not(:has(.ans-cc))')
+        if not await content.count() or not await content.evaluate_all(
+            "nodes => nodes.some(n => n.innerText.trim() || n.querySelector('img, audio, video'))"
+        ):
+            return 'unconfirmed'
         for _ in range(500):
             if should_stop():return 'unconfirmed'
             if config.limit_max_minutes and clock.reached(config.limit_max_minutes):return 'limit'
@@ -40,7 +54,7 @@ async def read_course(adapter,page,clock,config,should_stop):
             await asyncio.sleep(1)
             if await page.evaluate('window.scrollY+window.innerHeight>=document.documentElement.scrollHeight-2'):break
         else:return 'unconfirmed'
-        if not await ready_images(page.locator('#rftNoteContent' if note else '#contentDescriptionBox .ans-cc'),lambda:should_stop() or clock.reached(config.limit_max_minutes)):
+        if not await ready_images(content,lambda:should_stop() or clock.reached(config.limit_max_minutes)):
             if clock.reached(config.limit_max_minutes):return 'limit'
             logger.warn('专题正文图片尚未完整加载，保留当前页。')
             return 'unconfirmed'
@@ -54,6 +68,79 @@ async def read_course(adapter,page,clock,config,should_stop):
         await nxt.click(timeout=3000)
         await page.wait_for_url(lambda url:url!=previous,timeout=15000)
         await page.wait_for_load_state('domcontentloaded')
+    return 'unconfirmed'
+
+
+async def read_points_list(adapter, page, clock, config, should_stop):
+    names = page.locator(POINTS_CARDS).locator('.book-name:visible')
+    seen = set()
+    for _ in range(50):
+        await names.first.wait_for(timeout=15000)
+        titles = tuple(await names.all_inner_texts())
+        key = (page.url, titles)
+        if key in seen:
+            return 'unconfirmed'
+        seen.add(key)
+        for index, title in enumerate(titles):
+            if should_stop():
+                return 'unconfirmed'
+            if clock.reached(config.limit_max_minutes):
+                return 'limit'
+            if tuple(await names.all_inner_texts()) != titles:
+                return 'unconfirmed'
+            name = names.nth(index)
+            if await name.locator('xpath=ancestor::li[1]').locator('.finished').count():
+                continue
+            pages_before = set(page.context.pages)
+            await name.click(timeout=3000)
+            for _ in range(150):
+                if should_stop():
+                    return 'unconfirmed'
+                tabs = [page] + [tab for tab in page.context.pages if tab not in pages_before]
+                detail = next((tab for tab in tabs if reading_url(tab.url)), None)
+                if detail is not None:
+                    break
+                await asyncio.sleep(.1)
+            else:
+                logger.warn(f'积分课《{title}》未打开可识别的阅读页。')
+                return 'unconfirmed'
+            await detail.wait_for_load_state('domcontentloaded', timeout=15000)
+            result = await read_course(adapter, detail, clock, config, should_stop)
+            adapter._read_done = False
+            if result != 'finished':
+                return result
+            if detail is page:
+                for _ in range(500):
+                    if should_stop():
+                        return 'unconfirmed'
+                    if page.url == key[0]:
+                        break
+                    previous = page.url
+                    await page.go_back(wait_until='domcontentloaded', timeout=15000)
+                    if page.url == previous:
+                        return 'unconfirmed'
+                else:
+                    return 'unconfirmed'
+                await names.first.wait_for(timeout=15000)
+            else:
+                await detail.close()
+        nxt = page.locator('.arrow:visible:not(.disabled):not([aria-disabled="true"])').filter(has_text=re.compile(r'^\s*下一页\s*$'))
+        count = await nxt.count()
+        if count > 1:
+            return 'unconfirmed'
+        if not count or not await nxt.is_enabled():
+            adapter._read_done = True
+            return 'finished'
+        await nxt.click(timeout=3000)
+        for _ in range(150):
+            if should_stop():
+                return 'unconfirmed'
+            current = tuple(await names.all_inner_texts())
+            if current and (page.url, current) != key:
+                break
+            await asyncio.sleep(.1)
+        else:
+            return 'unconfirmed'
     return 'unconfirmed'
 
 

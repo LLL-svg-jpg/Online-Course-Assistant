@@ -97,20 +97,22 @@ def capture_round(exe: Path, output: Path, label: str) -> tuple[int, dict[str, I
         if dpi < 96:
             raise RuntimeError(f"异常窗口 DPI：{dpi}")
         rect = rect_of(hwnd)
+        scale = dpi / 144
         images = {}
         for name, tab_x in (("course", 90), ("ai", 220), ("settings", 345)):
-            click(rect.left + tab_x, rect.top + 120)
+            tab_position = (rect.left + round(tab_x * scale), rect.top + round(120 * scale))
+            click(*tab_position)
             activate(hwnd)
             time.sleep(0.2)
             image = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom))
-            if name == "ai" and not ai_labels_visible(image):
-                click(rect.left + tab_x, rect.top + 120)
+            if name == "ai" and not ai_labels_visible(image, dpi):
+                click(*tab_position)
                 activate(hwnd)
                 time.sleep(0.2)
                 image = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom))
             image.save(output / f"{label}_{name}.png")
             images[name] = image
-        click(rect.left + 70, rect.top + 485)
+        click(rect.left + round(70 * scale), rect.top + round(525 * scale))
         activate(hwnd)
         time.sleep(0.2)
         images["about"] = ImageGrab.grab(
@@ -156,14 +158,27 @@ def changed_fraction(a: Image.Image, b: Image.Image) -> float:
         delta.width * delta.height)
 
 
-def ai_labels_visible(image: Image.Image) -> bool:
+def ai_labels_visible(image: Image.Image, dpi: int = 144) -> bool:
     # 四个左列字段名不会被输入框覆盖；空白截图曾漏过整列标签。
-    if image.width < 118 or image.height < 470:
+    scale = dpi / 144
+    if image.width < 118 * scale or image.height < 470 * scale:
         return False
     boxes = ((35, 220, 118, 270), (35, 285, 118, 340),
              (35, 365, 118, 400), (35, 430, 118, 470))
     for box in boxes:
-        histogram = image.crop(box).convert("L").histogram()
+        histogram = image.crop(tuple(round(value * scale) for value in box)).convert("L").histogram()
+        if sum(histogram[:110]) < 20:
+            return False
+    return True
+
+
+def about_buttons_visible(image: Image.Image, dpi: int = 144) -> bool:
+    scale = dpi / 144
+    selection = image.crop(tuple(round(value * scale) for value in (35, 508, 41, 540))).convert("RGB")
+    if not any(count > 10 and color == (11, 92, 173) for count, color in selection.getcolors(256) or []):
+        return False
+    for box in ((215, 309, 334, 338), (376, 309, 505, 338)):
+        histogram = image.crop(tuple(round(value * scale) for value in box)).convert("L").histogram()
         if sum(histogram[:110]) < 20:
             return False
     return True
@@ -210,8 +225,11 @@ def main() -> int:
                 config.get("course", {}).get("list")):
             raise RuntimeError("测试副本的自动保存配置含有非空个人字段")
     second_dpi, second = capture_round(copy / EXE_NAME, output, "second")
-    if not all(ai_labels_visible(images["ai"]) for images in (first, second)):
+    rounds = ((first_dpi, first), (second_dpi, second))
+    if not all(ai_labels_visible(images["ai"], dpi) for dpi, images in rounds):
         raise RuntimeError("AI 页字段标签未完整显示，首次启动视觉验收失败")
+    if not all(about_buttons_visible(images["about"], dpi) for dpi, images in rounds):
+        raise RuntimeError("未进入关于页，或关于页两个检查按钮未完整显示")
     for images in (first, second):
         if (changed_fraction(images["course"], images["ai"]) < 0.02 or
                 changed_fraction(images["ai"], images["settings"]) < 0.02 or
@@ -228,6 +246,7 @@ def main() -> int:
     result = {"first_dpi": first_dpi, "second_dpi": second_dpi,
               "default_config_created_after_first": generated_config.exists(),
               "changed_fraction": difference,
+              "about_buttons_visible": True,
               "visual_status": "截图已保存，任务栏和 Alt-Tab 图标仍需人工核对"}
     (output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2),
                                         encoding="utf-8")

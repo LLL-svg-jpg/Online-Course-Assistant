@@ -314,27 +314,28 @@ class ZhihuishuAdapter(PlatformAdapter):
     # 打开课程页后用来识别"这不是课程页"的特征
     ERROR_HINTS = ("404", "页面不存在", "找不到", "无权限", "not found", "出错了")
 
+    def _set_course_layout(self, url: str) -> None:
+        parsed = urlparse(url)
+        host, path = parsed.hostname, parsed.path.rstrip("/").lower()
+        self.is_hike = host == "hike.zhihuishu.com"
+        self.is_fusion = host == "fusioncourseh5.zhihuishu.com" and path == "/stustudy/index"
+        self.is_shared = self.is_fusion or (host == "studyvideoh5.zhihuishu.com" and path.startswith("/stustudy"))
+        self.is_mooc = host == "wisdom-mooc.zhihuishu.com" and path == "/study/index"
+        legacy_shared = host == "studyh5.zhihuishu.com" and path == "/videostudy.html"
+        self.confirm_catalog_progress = self.is_shared or self.is_mooc or legacy_shared
+        self.ui_playback = self.is_shared or self.is_mooc
+        self.QUESTION_TITLE_SEL = "#playTopic-dialog .topic-title" if self.ui_playback else ".topic-title"
+        self.QUESTION_LIST_SEL = "#playTopic-dialog .el-pager" if self.ui_playback else ".el-scrollbar__view"
+        self.OPTION_SEL = "#playTopic-dialog .topic-item" if self.ui_playback else ".topic-item"
+        self.course_url = url
+
     async def open_course(self, page: Page, url: str) -> str:
         self._confirmed_tests.clear()
         self._knowledge_lessons.clear()
         self._knowledge_done.clear()
-        self.is_hike = "hike.zhihuishu.com" in url
-        parsed = urlparse(url)
-        self.is_fusion = (parsed.hostname or "").lower() == "fusioncourseh5.zhihuishu.com" \
-            and parsed.path.rstrip("/").lower() == "/stustudy/index"
-        self.is_shared = self.is_fusion or ((parsed.hostname or "").lower() == "studyvideoh5.zhihuishu.com"
-                                           and parsed.path.lower().startswith("/stustudy"))
-        self.is_mooc = (parsed.hostname or "").lower() == "wisdom-mooc.zhihuishu.com" \
-            and parsed.path.rstrip("/").lower() == "/study/index"
-        self.confirm_catalog_progress = self.is_shared or self.is_mooc
-        self.ui_playback = self.is_shared or self.is_mooc
-        if self.is_mooc:
-            self.course_url = url
-            await self._watch_manual_lessons(page)
-        if self.is_shared or self.is_mooc:
-            self.QUESTION_TITLE_SEL = "#playTopic-dialog .topic-title"
-            self.QUESTION_LIST_SEL = "#playTopic-dialog .el-pager"
-            self.OPTION_SEL = "#playTopic-dialog .topic-item"
+        self.lesson_sel = ""
+        self._set_course_layout(url)
+        await self._watch_manual_lessons(page)
         self._fusion_title = asyncio.get_running_loop().create_future()
 
         async def read_title(response):
@@ -356,13 +357,11 @@ class ZhihuishuAdapter(PlatformAdapter):
                 course_title.set_result(name)
 
         course_title = self._fusion_title
-        if self.is_fusion:
-            page.on("response", read_title)
+        page.on("response", read_title)
         try:
             return await self._open_course(page, url)
         finally:
-            if self.is_fusion:
-                page.remove_listener("response", read_title)
+            page.remove_listener("response", read_title)
             if not course_title.done():
                 course_title.cancel()
 
@@ -370,6 +369,7 @@ class ZhihuishuAdapter(PlatformAdapter):
         response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         # 播放页是 SPA，DOM 就绪不等于内容渲染完
         await page.wait_for_timeout(3500)
+        self._set_course_layout(page.url)
 
         status = response.status if response else 0
         if status >= 400:
@@ -379,9 +379,6 @@ class ZhihuishuAdapter(PlatformAdapter):
         if not await self.is_logged_in(page):
             logger.error("打开课程页时被跳回登录页，说明登录状态未生效。")
             return "未登录"
-        if self.is_shared or self.is_mooc:
-            self.course_url = page.url
-
         if self.is_fusion:
             try:
                 await page.wait_for_selector("ul.list li.video .catalogue_title", state="attached", timeout=15000)
@@ -535,11 +532,31 @@ class ZhihuishuAdapter(PlatformAdapter):
                 progress = await handle.query_selector(".progress-num")
                 if progress and (await progress.text_content() or "").strip() == "100%":
                     finished = True
-            if kind == "chapter" and str(index) in self._confirmed_tests:
+            key = await self._shared_lesson_key(handle) if self.confirm_catalog_progress else str(index)
+            if kind == "chapter" and key in self._confirmed_tests:
                 finished = True
             lessons.append(Lesson(title=title or "未命名小节", handle=handle,
-                                  finished=finished, key=str(index), kind=kind))
+                                  finished=finished, key=key, kind=kind))
+        if self.confirm_catalog_progress and (any(not item.key for item in lessons)
+                or len({item.key for item in lessons}) != len(lessons)):
+            raise RuntimeError("共享课目录中存在无法唯一识别的小节，无法核对进度。")
         return lessons
+
+    async def _shared_lesson_key(self, handle):
+        return await handle.evaluate(r"""row => {
+            const test = row.classList.contains('chapter-test');
+            const kind = test ? 'chapter:' : 'video:';
+            const id = row.dataset.videoId || row.dataset.lessonId;
+            if (id) return kind + 'id:' + id;
+            const title = row.querySelector(test ? '.name, .text' : '.catalogue_title, .lesson-name, .title');
+            const label = row.cloneNode(true);
+            label.querySelectorAll('.progress-num, .percent, .study-percent, .time_icofinish, .icon-finish').forEach(n => n.remove());
+            const text = (title?.textContent || row.getAttribute('title') || label.textContent).trim().replace(/\s+/g, ' ');
+            let header = row.previousElementSibling;
+            while (header && !header.matches('.chapter')) header = header.previousElementSibling;
+            const group = (header || row.closest('ul.list'))?.querySelector('.catalogue_title3')?.textContent.trim() || '';
+            return text ? kind + JSON.stringify([group, text]) : '';
+        }""")
 
     async def _list_mooc_lessons(self, page: Page) -> list[Lesson]:
         self.lesson_sel = (".catalog-com .chapter-item:not(:has(.chapter-content-second)), "
@@ -582,12 +599,12 @@ class ZhihuishuAdapter(PlatformAdapter):
         for index, handle in enumerate(handles):
             classes = (await handle.get_attribute("class") or "").split()
             if any(marker in classes for marker in markers):
-                return str(index)
+                return await self._shared_lesson_key(handle) if self.confirm_catalog_progress else str(index)
         return ""
 
     async def confirm_lesson_completion(self, page: Page, lesson: Lesson) -> bool:
         lessons = await self.list_lessons(page)
-        return any(item.key == lesson.key and item.title == lesson.title
+        return any(item.key == lesson.key and (self.confirm_catalog_progress or item.title == lesson.title)
                    and item.finished for item in lessons)
 
     async def ensure_playing(self, page: Page) -> bool:
@@ -1044,17 +1061,17 @@ class ZhihuishuAdapter(PlatformAdapter):
                     return f"{progress}%"
                 return "100%" if lesson.finished else "0%"
             return ""
-        if self.is_fusion:
-            progress = page.locator("ul.list li.video.current_play .progress-num").first
-            if await progress.count():
-                return (await progress.text_content() or "").strip()
-        for sel in (".percent", ".study-percent", ".progress-num"):
+        shared_catalog = self.confirm_catalog_progress or self.is_shared
+        scope = page
+        if shared_catalog:
+            catalog = self.lesson_sel or "ul.list li.video"
+            active = ", ".join(f".{marker}" for marker in self.LESSON_ACTIVE_MARKERS)
+            scope = page.locator(f":is({catalog}):is({active})").first
+        for sel in (".progress-num", ".percent", ".study-percent") if shared_catalog else (".percent", ".study-percent", ".progress-num"):
             try:
-                node = await page.query_selector(sel)
-                if node:
-                    text = (await node.text_content() or "").strip()
-                    if text:
-                        return text
+                text = await scope.locator(sel).evaluate_all("nodes => nodes[0]?.textContent.trim() || ''")
+                if text:
+                    return text
             except Exception:
                 continue
         try:
@@ -1074,11 +1091,11 @@ class ZhihuishuAdapter(PlatformAdapter):
         共享课优先看目录完成标记；高亮移走可能是用户手动切课，不能当完成。
         其他旧播放页保留原有高亮判据，视频播到末尾作兜底。
         """
-        if (self.is_shared or self.is_mooc) and await self.confirm_lesson_completion(page, lesson):
+        if (self.confirm_catalog_progress or self.is_shared) and await self.confirm_lesson_completion(page, lesson):
             return True
         if self.is_mooc and await self.active_lesson_key(page) != lesson.key:
             return False
-        if not self.is_shared and not self.is_mooc:
+        if not self.confirm_catalog_progress and not self.is_shared and not self.is_mooc:
             markers = ((self.HIKE_LESSON_ACTIVE,) if self.is_hike
                        else self.LESSON_ACTIVE_MARKERS)
             cls = await lesson.handle.get_attribute("class") or ""

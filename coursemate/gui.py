@@ -1247,7 +1247,10 @@ class CourseMateGUI:
             self.project_link.bind(event, self._open_project)
         self.deps_label = ttk.Label(box, text="", style="Hint.TLabel")
         self.deps_label.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        ttk.Button(box, text="检查运行依赖", command=self._show_deps).grid(
+        # 主题按钮首绘可能为空，和字号栏一样使用普通 Tk 控件。
+        tk.Button(box, text="检查运行依赖", command=self._show_deps, font=FONT,
+                  bg="#ffffff", activebackground="#e5f1fb", relief="solid", bd=1,
+                  padx=10, pady=3).grid(
             row=4, column=0, sticky="w", pady=(8, 0))
         self.check_update_button = ttk.Button(box, text="检查更新", command=self._check_updates)
         self.check_update_button.grid(row=4, column=1, sticky="w", padx=(8, 0), pady=(8, 0))

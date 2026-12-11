@@ -229,29 +229,30 @@ class IcveAdapter(PlatformAdapter):
 
     async def _expand_catalog(self, page: Page, focus_paths=()) -> None:
         """展开目录；缺项重试时优先展开其上次所在的章节。"""
+        group_selector = ".iChild, .fIteml"
         focus = {(path[0], path[1]) for path in focus_paths if len(path) >= 2}
         roots = page.locator(".listItem")
         for i in range(await roots.count()):
             root = roots.nth(i)
-            groups = root.locator(".iChild")
+            groups = root.locator(group_selector)
             if not await groups.count() or not await groups.first.is_visible():
                 await root.locator(":scope > .items > .ts").click(timeout=5000)
-            await root.locator(".iChild").first.wait_for(timeout=10000)
+            await groups.first.wait_for(timeout=10000)
 
         ordered: list[tuple[int, int]] = []
         for i in range(await roots.count()):
-            children = roots.nth(i).locator(".iChild")
+            children = roots.nth(i).locator(group_selector)
             for j in range(await children.count()):
                 if (i, j) in focus:
                     ordered.append((i, j))
         for i in range(await roots.count()):
-            children = roots.nth(i).locator(".iChild")
+            children = roots.nth(i).locator(group_selector)
             for j in range(await children.count()):
                 if (i, j) not in focus:
                     ordered.append((i, j))
 
         for i, j in ordered:
-            child = roots.nth(i).locator(".iChild").nth(j)
+            child = roots.nth(i).locator(group_selector).nth(j)
             files = child.locator("..").locator(":scope > .fList .fwi")
             if not await files.count() or not await files.first.is_visible():
                 await child.locator(".ts").click(timeout=5000)

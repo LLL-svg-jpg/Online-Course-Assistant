@@ -310,15 +310,18 @@ def _match_option(result: AnswerResult, question: Question) -> list[str]:
 
 
 def _match_option_texts(texts: list[str], question: Question) -> list[str]:
-    options = [(opt.key.upper(), normalize(opt.text)) for opt in question.options]
+    options = [(opt.key.upper(), normalize(opt.text, case_sensitive=True)) for opt in question.options]
     matched = []
     for wanted in texts:
-        target = normalize(wanted)
+        target = normalize(wanted, case_sensitive=True)
         if not target:
             return []
         candidates = [key for key, body in options if body == target]
         if not candidates:
-            candidates = [key for key, body in options if body and (target in body or body in target)]
+            candidates = [key for key, body in options if body.lower() == target.lower()]
+        if not candidates:
+            folded = target.lower()
+            candidates = [key for key, body in options if body and (folded in body.lower() or body.lower() in folded)]
         if len(candidates) != 1:
             return []
         if candidates[0] not in matched:

@@ -26,19 +26,23 @@ class KnowledgeFeedback:
 
     @staticmethod
     def identity(question):
-        content = [normalize(question.stem), question.qtype,
-                   sorted(normalize(option.text) for option in question.options)]
+        stem = normalize(question.stem, case_sensitive=True)
+        options = sorted(normalize(option.text, case_sensitive=True) for option in question.options)
+        content = [stem, question.qtype, options]
+        # 旧反馈只有哈希，无法判断其中的字母原来是什么大小写。
+        if any(text.lower() != text.upper() for text in (stem, *options)):
+            content.insert(0, "case-sensitive")
         if question.image_identity:
             content.append(question.image_identity)
         return hashlib.sha256(json.dumps(content, ensure_ascii=False).encode()).hexdigest()
 
     @staticmethod
     def selection(question, keys):
-        return sorted(normalize(opt.text) for opt in question.options if opt.key in keys)
+        return sorted(normalize(opt.text, case_sensitive=True) for opt in question.options if opt.key in keys)
 
     def correct(self, question):
         texts = self.items.get(self.identity(question), {}).get("correct", [])
-        keys = [opt.key for opt in question.options if normalize(opt.text) in texts]
+        keys = [opt.key for opt in question.options if normalize(opt.text, case_sensitive=True) in texts]
         return keys if texts and len(keys) == len(texts) else []
 
     def correct_text(self, question):

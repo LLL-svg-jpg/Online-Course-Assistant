@@ -9,10 +9,11 @@ import re
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
-from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
 from .answer.ai import match_option
 from .answer.base import AnswerResult, Option, Question, visual_identity
+from .learning_resources import ready_images
 from .logger import Logger
 from .zhihuishu_knowledge import KnowledgeFeedback
 
@@ -24,6 +25,11 @@ COURSE_HOSTS = {'fusioncourseh5.zhihuishu.com', 'studywisdomh5.zhihuishu.com'}
 def assessment_kind(url):
     p = urlsplit(url)
     host, path = (p.hostname or '').lower(), p.path.rstrip('/')
+    if host == 'zhihuishu.com' or host.endswith('.zhihuishu.com'):
+        if path == '/atHomeworkExam/stu/homeworkQ/exerciseList':
+            return 'campus-homework'
+        if path == '/atHomeworkExam/stu/examQ/examexercise':
+            return 'campus-exam'
     if host == 'studentexamcomh5.zhihuishu.com' and re.fullmatch(r'/studentReviewTestOrExam(?:/[^/?#]+)*', path):
         return 'practice'
     if host == 'smartcourseexam.zhihuishu.com' and re.fullmatch(r'/ReviewExam(?:/[^/?#]+)*', path):
@@ -43,6 +49,8 @@ def assessment_kind(url):
         if re.search(r'/masteryHistory(?:/|$)', path):
             return 'history'
     if host == 'polymas.com' or host.endswith('.polymas.com'):
+        if re.search(r'/exam-hub/[^/]+(?:/[^/]+)*/stu/answer-training$', path):
+            return 'training'
         if re.search(r'/stu-hike/stuHomeworkDo(?:/|$)', path) or re.search(r'/stu/answer-homework(?:/|$)', path):
             return 'homework'
         if re.search(r'/stu-exam/answer-exam(?:/|$)', path):
@@ -74,6 +82,10 @@ LAYOUTS = (
            '.grid.grid-cols-7 > button'),
     Layout('.q_main', '.question_score', '.question-topic', 'label', 'input[type="text"], textarea',
            '.card_ul .card_li', '.check_btn:not(.is-disabled)'),
+    Layout('div:has(> .questionContent)', '.questionTit', ':scope > .questionContent',
+           '.optionUl label', 'textarea.questiontextarea, textarea.ShortAnswer-textarea, '
+           '.questiontextarea textarea, .ShortAnswer-textarea textarea',
+           next='span.Topicswitchingbtn:nth-child(2):not(.disabled):not(.is-disabled):not([aria-disabled="true"])'),
     Layout('.question-item', '.title-box, .combination-title', '.qeustion-content, .combination-content',
            '.option-item', '.vditor-reset[contenteditable="true"], textarea'),
 )
@@ -102,13 +114,18 @@ async def question_scope(row):
     return row
 
 
-async def question_image(row):
+async def question_image(row, should_stop=lambda: False):
     row = await question_scope(row)
-    media = row.locator('img:visible, canvas:visible, svg:visible, [class*="formula"]:visible, .font-cxsecret:visible')
+    media = row.locator('img:visible, canvas:visible, svg:visible, math:visible, [class*="formula"]:visible, .font-cxsecret:visible')
     if not await media.count():
         return ''
-    await row.locator('img').evaluate_all('ns=>Promise.all(ns.map(n=>n.decode().catch(()=>{})))')
-    return 'data:image/png;base64,' + base64.b64encode(await row.screenshot(timeout=5000)).decode('ascii')
+    if not await ready_images(row, should_stop):
+        return None
+    try:
+        png = await row.screenshot(timeout=5000)
+    except PlaywrightTimeoutError:
+        return None
+    return 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')
 
 
 async def find_layout(page):
@@ -133,7 +150,7 @@ async def option_text(option):
 async def read_question(row, layout, index=0, capture=True):
     kind = ' '.join(await row.locator(layout.kind).all_inner_texts())
     qtype = ('multiple' if '多选' in kind else 'judge' if '判断' in kind else 'single' if '单选' in kind
-             else 'fill' if '填空' in kind or '问答' in kind or '简答' in kind else 'unknown')
+             else 'fill' if any(label in kind for label in ('填空', '问答', '简答', '名词解释')) else 'unknown')
     stem = await question_text(row.locator(layout.stem))
     options, chosen = [], []
     if qtype != 'fill':
@@ -146,18 +163,35 @@ async def read_question(row, layout, index=0, capture=True):
     if blanks > 1:
         stem += f'\n[共{blanks}空，请在 text 中按顺序返回 JSON 字符串数组]'
     return Question(stem, options, qtype=qtype, context='chapter', index=index,
-                    selected_keys=chosen, visual_id=await visual_identity(row), image_data_url=await question_image(row) if capture else '')
+                    selected_keys=chosen, visual_id=await visual_identity(row),
+                    image_data_url=(await question_image(row) or '') if capture else '')
+
+
+def plain_fraction(value):
+    text = value.strip()
+    for start, end in (('$$', '$$'), ('$', '$'), (r'\(', r'\)'), (r'\[', r'\]')):
+        if text.startswith(start) and text.endswith(end):
+            text = text[len(start):-len(end)].strip()
+            break
+    match = re.fullmatch(r'(-?)\s*\\[dt]?frac\s*\{\s*(-?\d+)\s*\}\s*\{\s*(\d+)\s*\}', text)
+    if match and match[3].lstrip('0'):
+        negative = bool(match[1]) != match[2].startswith('-')
+        return ('-' if negative else '') + match[2].lstrip('-') + '/' + match[3]
+    return value
 
 
 def blank_values(text, count):
     if count == 1:
-        return [text.strip()] if text.strip() else []
-    try:
-        values = json.loads(text)
-    except (ValueError, TypeError):
-        values = text.split('###')
-    return values if (isinstance(values, list) and len(values) == count
-                      and all(isinstance(v, str) and v.strip() for v in values)) else []
+        values = [text.strip()]
+    else:
+        try:
+            values = json.loads(text)
+        except ValueError:
+            values = text.split('###')
+    if (not isinstance(values, list) or len(values) != count
+            or not all(isinstance(v, str) and v.strip() for v in values)):
+        return []
+    return [plain_fraction(value) for value in values]
 
 
 async def input_values(inputs):
@@ -187,7 +221,7 @@ async def fill_question(row, layout, question, result):
 
 
 async def solve_row(row, layout, provider, cache, feedback, should_stop):
-    q = await read_question(row, layout)
+    q = await read_question(row, layout, capture=False)
     if should_stop() or not q.stem or q.qtype == 'unknown':
         return False
     if q.selected_keys or q.qtype == 'fill' and any(await input_values(row.locator(layout.inputs))):
@@ -199,13 +233,21 @@ async def solve_row(row, layout, provider, cache, feedback, should_stop):
     if answer is None and cache is not None and not q.feedback:
         answer = cache.get(q)
     if answer is None and provider is not None:
+        image = await question_image(row, should_stop)
+        if image is None or should_stop():
+            logger.warn('测评题图尚未完整加载，保留题目。')
+            return False
+        q.image_data_url = image
+        if image:
+            q.visual_id = await visual_identity(row)
         answer = await provider.solve(q)
     if should_stop() or not isinstance(answer, AnswerResult) or answer.empty:
         return False
     keys = match_option(answer, q) if q.is_choice else []
     if q.is_choice and not keys:
         return False
-    if feedback.rejected(q, keys, answer.text if q.qtype == 'fill' else ''):
+    text = answer.text if q.qtype == 'fill' else ''
+    if feedback.rejected(q, keys, text) or (text and feedback.rejected(q, keys, plain_fraction(text))):
         logger.warn('新版测评答案与网站已判错记录相同，停止重复提交。')
         return False
     return await fill_question(row, layout, q, answer)
@@ -247,6 +289,7 @@ async def solve_questions(page, provider, cache, feedback, should_stop):
                 return False
         return True
     seen = set()
+    training = assessment_kind(page.url) == 'training'
     for _ in range(500):
         if should_stop():
             return False
@@ -256,6 +299,8 @@ async def solve_questions(page, provider, cache, feedback, should_stop):
             return False
         seen.add(identity)
         for row in await rows.all():
+            if training and await row.locator('.stu-score-show:visible').count():
+                continue
             if not await solve_row(row, layout, provider, cache, feedback, should_stop):
                 return False
         nxt = page.locator(layout.next + ':visible') if layout.next else page.get_by_role('button', name='下一题', exact=True)
@@ -424,6 +469,9 @@ async def run_assessment(page, config, provider, cache, should_stop, practice=Fa
             await retry.click(timeout=3000)
         if not await solve_questions(page, provider, cache, feedback, should_stop):
             return False
+        if kind in ('campus-homework', 'campus-exam', 'training'):
+            logger.info('已处理当前页面可识别的题目，保留页面供核对。')
+            return True
         formal = kind == 'exam' or bool(await page.get_by_text(re.compile(r'期末考试|正式考试')).count())
         auto = config.exam_auto_submit if formal else config.auto_submit or practice and config.retry_until_correct
         if not auto:

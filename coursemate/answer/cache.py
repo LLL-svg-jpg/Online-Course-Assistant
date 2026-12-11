@@ -13,7 +13,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from .base import AnswerResult, Question, normalize
+from .base import AnswerResult, Question, question_stem
 
 _TEXT_VIEW_LOCK = threading.Lock()
 
@@ -128,12 +128,29 @@ class AnswerCache:
         key = question.cache_key
         if self._conn.execute("SELECT 1 FROM answers WHERE fingerprint=?", (key,)).fetchone():
             return key
+        previous = [question.previous_cache_key]
+        if not question.image_identity:
+            previous.append(question.legacy_fingerprint)
+        for old in previous:
+            record = self._conn.execute(
+                "SELECT stem,qtype,option_keys,option_texts FROM answers WHERE fingerprint=?", (old,)
+            ).fetchone()
+            if not record or question_stem(record[0]) != question_stem(question.stem) or record[1] != question.qtype:
+                continue
+            if question.is_choice:
+                correct = [question.option_identity(text) for text in json.loads(record[3])]
+                if question.image_identity:
+                    chosen = json.loads(record[2])
+                    current = [question.option_identity(o.text) for o in question.options if o.key in chosen]
+                    if not chosen or current != correct:
+                        continue
+                else:
+                    current = [question.option_identity(o.text) for o in question.options]
+                    if not correct or any(current.count(text) != 1 for text in correct):
+                        continue
+            return old
         if question.image_identity:
             return None
-        old = question.legacy_fingerprint
-        record = self._conn.execute("SELECT stem,qtype FROM answers WHERE fingerprint=?", (old,)).fetchone()
-        if record and normalize(record[0]) == normalize(question.stem) and record[1] == question.qtype:
-            return old
         if question.is_choice:
             key = self._knowledge_key(question)
             if self._conn.execute("SELECT 1 FROM answers WHERE fingerprint=?", (key,)).fetchone():

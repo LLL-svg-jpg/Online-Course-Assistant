@@ -21,12 +21,16 @@ def work_kind(url):
     p = urlsplit(url)
     host, path = p.hostname or '', p.path.rstrip('/')
     if host == 'chaoxing.com' or host.endswith('.chaoxing.com'):
+        if path == '/mooc2/exam/preview':
+            return 'exam-preview'
         if path in ('/mooc2/work/dowork', '/work/doHomeWorkNew', '/work/doHomeWork'):
             return 'work'
         if host == 'mobilelearn.chaoxing.com' and path == '/page/quiz/stu/answerQuestion2':
             return 'work'
     if host == 'ai.icve.com.cn' and re.fullmatch(r'/preview-exam(?:/[^/?#]+)*', path):
         return 'work' if path.rsplit('/',1)[-1] in ('1','3') else 'exam'
+    if host == 'zyk.icve.com.cn' and path == '/icve-study/coursePreview/seejob':
+        return 'review'
     if host == 'icve.com.cn' or host.endswith('.icve.com.cn'):
         if re.search(r'/(?:spockeepTest|spocjobTest|jobTes|keepTest|homeWork)(?:/|$)',path):
             return 'work'
@@ -51,6 +55,11 @@ LAYOUTS = (
     WorkLayout('.content-item', '[class*="title-content"]', 'label[class*="group-item"],label.ivu-radio-wrapper,label.ivu-checkbox-wrapper', 'div.center_btn > button:nth-child(2)'),
     WorkLayout('.q_content', '.divQuestionTitle,[name="fillblankTitle"]', '.questionOptions .q_option', '.paging_next'),
 )
+EXAM_PREVIEW_LAYOUT = WorkLayout(
+    '.questionLi',
+    ':scope > h3, :scope > p, :scope > div:not(.stem_answer,.mark_answer,.answerBg):not(:has(.answer_p,iframe,input,textarea,select))',
+    '.answerBg .answer_p',
+)
 
 
 async def run_work(page,config,provider,cache,should_stop,*,auto_submit=None,clock=None):
@@ -62,13 +71,18 @@ async def run_work(page,config,provider,cache,should_stop,*,auto_submit=None,clo
 
 
 async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=None):
-    if not config.answer_enabled or should_stop():
+    kind = work_kind(page.url)
+    review = kind == 'review'
+    if should_stop() or (not config.answer_enabled and not review):
         return False
     if cache is not None and not config.answer_cache:cache=None
     frame, layout = await find_work(page)
     if layout is None:
         logger.warn('未出现已识别的作业组件，保留页面。')
         return False
+    if review:
+        logger.info('已打开智慧职教资源库测验查看页，保留供人工核对。')
+        return True
     if await frame.locator('[mode="REVIEW_MODE"], .newAnswerBx:visible, .mark_answer:visible').count():
         await cache_work_feedback(page,cache)
         logger.info('当前是已交作业的解析页，不修改原作答。')
@@ -108,7 +122,11 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
                     q.visual_id = await visual_identity(scope)
             answer = cache.get(q) if cache is not None else None
             if answer is None and provider is not None:
-                q.image_data_url=await question_image(scope)
+                image = await question_image(scope, should_stop)
+                if image is None or should_stop():
+                    logger.warn('作业题图尚未完整加载，保留题目，不调用AI。')
+                    return False
+                q.image_data_url = image
                 answer = await provider.solve(q)
             if should_stop() or not isinstance(answer,AnswerResult) or answer.empty:
                 return False
@@ -132,6 +150,9 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
             return False
     else:
         return False
+    if kind == 'exam-preview':
+        logger.info('学习通整卷预览已填写，保留页面供核对。')
+        return True
     submit = auto_submit if auto_submit is not None else (config.exam_auto_submit if work_kind(page.url)=='exam' else config.auto_submit)
     if not submit:
         logger.info('作业已填写，按设置保留供人工保存或提交。')
@@ -183,9 +204,10 @@ async def cache_work_feedback(page,cache,questions=()):
 
 
 async def find_work(page):
+    layouts = (EXAM_PREVIEW_LAYOUT,) + LAYOUTS if work_kind(page.url) == 'exam-preview' else LAYOUTS
     for _ in range(150):
         for frame in (page.frames if hasattr(page,'frames') else [page]+page.child_frames):
-            for layout in LAYOUTS:
+            for layout in layouts:
                 if await frame.locator(layout.row+':visible').filter(has=frame.locator(layout.title)).count():
                     return frame,layout
         await asyncio.sleep(.1)
@@ -203,17 +225,24 @@ async def question_rows(frame,layout):
 async def text_controls(row):
     controls = await row.locator('input[type="text"]:visible, input:not([type]):visible, textarea:visible, [contenteditable="true"]:visible, select').all()
     controls = [n for n in controls if not await n.evaluate("n=>n.tagName==='INPUT'&&!!n.closest('.line_answer_ct')?.querySelector('.selectBox')")]
-    for iframe in await row.locator('iframe').all():
-        if not await iframe.is_visible():
-            continue
-        handle = await iframe.element_handle()
-        frame = await handle.content_frame()
-        if frame is not None:
-            controls.extend(await frame.locator('body[contenteditable="true"], body.view [contenteditable="true"]').all())
-        await handle.dispose()
+    controls.extend(await iframe_editors(row))
     # 旧连线自绘下拉和原生select是两种独立组件，不把隐藏答案输入当可填表单。
     controls.extend(await row.locator('.line_answer_ct .selectBox:not(:has(select))').all())
     return controls
+
+
+async def iframe_editors(scope):
+    editors = []
+    for iframe in await scope.locator('iframe:visible').all():
+        handle = await iframe.element_handle()
+        try:
+            frame = await handle.content_frame()
+            if frame is not None:
+                editors.extend(await frame.locator('body[contenteditable="true"], body.view [contenteditable="true"]').all())
+                editors.extend(await iframe_editors(frame))
+        finally:
+            await handle.dispose()
+    return editors
 
 
 async def control_values(controls):
@@ -268,7 +297,8 @@ async def read_work_question(row,layout,index=0,capture=True):
             labels=await control.locator('option, li[data]').all_inner_texts()
             if labels:stem+=f'\n第{i+1}项可选文字：'+ '；'.join(labels)
     return Question(stem,options,qtype=qtype,context='chapter',index=index,selected_keys=selected,
-                    visual_id=await visual_identity(await question_scope(row)), image_data_url=await question_image(row) if capture else '')
+                    visual_id=await visual_identity(await question_scope(row)),
+                    image_data_url=(await question_image(row) or '') if capture else '')
 
 
 async def option_selected(node,row):

@@ -43,7 +43,7 @@ class ZhihuishuPolymasAdapter(ZhihuishuAdapter):
     async def is_logged_in(self, page):
         p = urlsplit(page.url)
         if p.hostname and (p.hostname == 'polymas.com' or p.hostname.endswith('.polymas.com')):
-            return bool(await page.locator('.source-icon, .el-tree-node, .header-title-wrap, .questionContent, .q_main, .question-item .qeustion-content').count())
+            return bool(await page.locator('.source-icon, .el-tree-node, .header-title-wrap, .questionContent, .q_main, .question-item .qeustion-content, .question-item .combination-content').count())
         return await super().is_logged_in(page)
 
     async def login(self, page, context, username, password):
