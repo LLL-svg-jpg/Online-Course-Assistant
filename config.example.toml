@@ -57,11 +57,11 @@ enabled = true
 retry_until_correct = true
 # 视频弹题只在 retry_until_correct = false 时使用；独立章节测验答完后也使用此开关
 auto_submit = false
-# 学习通独立考试单独控制；默认由人工交卷
+# 正式考试只允许手动交卷，保留旧版兼容字段
 exam_auto_submit = false
 # AI 服务商：anthropic / openai_compatible
 provider = "anthropic"
-# API Key。也可改用环境变量 ANTHROPIC_API_KEY / OPENAI_API_KEY
+# 仅 Anthropic 和 OpenAI 官方接口可使用对应的环境变量，其他接口请单独填写密钥
 api_key = ""
 # 模型。默认 claude-opus-5（最强，答题准确率优先）
 # 想省钱可换 claude-sonnet-5；配合下方 cache = true，重复题目不会重复计费

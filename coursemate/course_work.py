@@ -12,7 +12,8 @@ from .answer.ai import match_option
 from .answer.base import AnswerResult, Option, Question, normalize, visual_identity
 from .learning_resources import ready_images
 from .logger import Logger
-from .zhihuishu_assessment import blank_values, question_image, question_scope, question_text
+from .zhihuishu_assessment import (SUBMISSION_WARNING, blank_values, is_submit_button,
+                                    question_image, question_scope, question_text, submission_allowed)
 
 logger = Logger()
 
@@ -96,6 +97,8 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
     for _ in range(300):
         if should_stop():
             return False
+        if await frame.locator(layout.row+':visible').filter(has_not=frame.locator(layout.title)).count():
+            return False
         rows = await question_rows(frame, layout)
         signature = tuple([(await read_work_question(row,layout,index,capture=False)).fingerprint for index,row in enumerate(rows)])
         if not signature or signature in seen:
@@ -135,7 +138,8 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
             if not await fill_work_question(row,layout,q,answer):
                 return False
         nxt = frame.locator(layout.next+':visible') if layout.next else frame.get_by_role('button',name='下一题',exact=True)
-        if not await nxt.count() or not await nxt.first.is_enabled() or await nxt.first.get_attribute('aria-disabled') == 'true':
+        if (not await nxt.count() or not await nxt.first.is_enabled() or await nxt.first.get_attribute('aria-disabled') == 'true'
+                or await is_submit_button(nxt.first)):
             break
         await nxt.first.click(timeout=3000)
         for _ in range(100):
@@ -153,9 +157,16 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
     if kind == 'exam-preview':
         logger.info('学习通整卷预览已填写，保留页面供核对。')
         return True
-    submit = auto_submit if auto_submit is not None else (config.exam_auto_submit if work_kind(page.url)=='exam' else config.auto_submit)
+    from .exam import is_exam_url
+    if kind == 'exam' or any(work_kind(u) in ('exam','exam-preview') or is_exam_url(u) for u in (page.url,frame.url)):
+        logger.info('正式考试已填写，请核对后手动交卷。')
+        return False
+    submit = auto_submit if auto_submit is not None else config.auto_submit
     if not submit:
         logger.info('作业已填写，按设置保留供人工保存或提交。')
+        return False
+    if not await work_complete(frame,layout,questions,len(rows)):
+        logger.warn('未确认全部题目完成，保留作业页。')
         return False
     submitted=await submit_work(frame,should_stop)
     if submitted:await cache_work_feedback(page,cache,questions)
@@ -291,12 +302,11 @@ async def read_work_question(row,layout,index=0,capture=True):
         qtype='fill'
     if qtype=='fill':
         options=[]
-        if len(controls)>1:
-            stem+=f'\n[共{len(controls)}个输入，text按顺序返回JSON字符串数组]'
         for i,control in enumerate(controls):
             labels=await control.locator('option, li[data]').all_inner_texts()
             if labels:stem+=f'\n第{i+1}项可选文字：'+ '；'.join(labels)
     return Question(stem,options,qtype=qtype,context='chapter',index=index,selected_keys=selected,
+                    blank_count=len(controls) if qtype=='fill' else 0,
                     visual_id=await visual_identity(await question_scope(row)),
                     image_data_url=(await question_image(row) or '') if capture else '')
 
@@ -357,7 +367,29 @@ async def fill_work_question(row,layout,q,answer):
     return {o.key for n,o in zip(await nodes.all(),q.options) if await option_selected(n,row)}==set(keys)
 
 
+async def work_complete(frame,layout,questions,visible):
+    if not await submission_allowed(frame,len(questions)):
+        return False
+    if await frame.locator(layout.row+':visible').filter(has_not=frame.locator(layout.title)).count():
+        return False
+    rows=await question_rows(frame,layout)
+    if len(rows)!=visible:
+        return False
+    for row,original in zip(rows,questions[-visible:]):
+        current=await read_work_question(row,layout,capture=False)
+        if current.fingerprint!=original.fingerprint:
+            return False
+        if current.qtype=='fill':
+            values=await control_values(await text_controls(row))
+            if not values or not all(value.strip() for value in values):
+                return False
+        elif not current.selected_keys:
+            return False
+    return True
+
+
 async def submit_work(frame,should_stop):
+    if should_stop():return False
     if await frame.locator('.TiMu.newTiMu:visible').count():
         from .platforms.chaoxing import ChaoxingAdapter
         return await ChaoxingAdapter().submit_answer(frame.page,auto_submit=True)
@@ -365,19 +397,20 @@ async def submit_work(frame,should_stop):
     if not await buttons.count():
         buttons=frame.get_by_role('button',name=re.compile(r'^(提交|提交作业|提交答案|提交试卷|交卷)$'))
     if should_stop() or await buttons.count()!=1:return False
+    success=frame.get_by_text(re.compile(r'^(提交成功(?:，即将关闭当前页面[！!]?)?|试卷已提交成功|作业提交成功|答题成功|交卷成功)[！!。]?$')).and_(frame.locator(':visible'))
+    before=await success.count()
     await buttons.click(timeout=3000)
     for _ in range(150):
         if should_stop():return False
         dialog=frame.locator('.el-message-box:visible,.layui-layer:visible,.ivu-modal:visible,#workpop:visible')
         if await dialog.count()==1:
-            if re.search(r'未答|漏题',await dialog.inner_text()):return False
+            if SUBMISSION_WARNING.search(await dialog.inner_text()):return False
             confirm=dialog.get_by_role('button',name=re.compile(r'^(确定|确认|提交|确认提交)$'))
             if await confirm.count()==1:
                 await confirm.click(timeout=3000)
                 await dialog.wait_for(state='hidden',timeout=5000)
-        if await frame.locator('.newAnswerBx:visible,.mark_answer:visible,.submit-success:visible').count():return True
-        success=frame.get_by_text(re.compile(r'^(提交成功(?:，即将关闭当前页面[！!]?)?|试卷已提交成功|作业提交成功|答题成功|交卷成功)$'))
-        if await success.count():return True
+        if await frame.locator('.newAnswerBx:visible,.mark_answer:visible').count():return True
+        if await success.count()>before:return True
         await asyncio.sleep(.1)
     logger.warn('点击提交后尚未取得网站结果，保留页面。')
     return False

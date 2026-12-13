@@ -24,7 +24,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from .config import SPEED_MAX, SPEED_MAX_UNLOCKED, SPEED_MIN, Config, ConfigError
+from .config import SPEED_MAX, SPEED_MAX_UNLOCKED, SPEED_MIN, Config, ConfigError, environment_key_name
 from .config_writer import save_config
 from .logger import Logger
 from .paths import app_dir, is_frozen, resource
@@ -927,11 +927,8 @@ class CourseMateGUI:
             variable=self.auto_submit_var)
         self.auto_submit_check.grid(row=14, column=0, columnspan=4, sticky="w", padx=(20, 0))
 
-        self.exam_auto_submit_var = tk.BooleanVar(value=False)
-        self.exam_auto_submit_check = ttk.Checkbutton(
-            tab, text="独立考试自动交卷（仅整卷题目均已作答；默认关闭）",
-            variable=self.exam_auto_submit_var)
-        self.exam_auto_submit_check.grid(row=15, column=0, columnspan=4, sticky="w", padx=(20, 0))
+        ttk.Label(tab, text="正式考试仅辅助填写，请核对后手动交卷。", style="Hint.TLabel").grid(
+            row=15, column=0, columnspan=4, sticky="w", padx=(20, 0))
 
         ttk.Label(tab, text="题库缓存、日志、开机自启等选项在「设置」页",
                   style="Hint.TLabel").grid(row=16, column=0, columnspan=4,
@@ -1602,7 +1599,6 @@ class CourseMateGUI:
         """视频弹题试错与章节测验提交互不影响。"""
         state = "normal" if self.answer_enabled_var.get() else "disabled"
         self.auto_submit_check.configure(state=state)
-        self.exam_auto_submit_check.configure(state=state)
 
     # ---------------- 界面与网络设置 ----------------
 
@@ -2266,7 +2262,6 @@ class CourseMateGUI:
         "speed": 1.5, "mute": True, "limit_max_minutes": 0,
         "allow_high_speed": False, "captcha_popup": True,
         "answer_enabled": True, "retry_until_correct": True, "auto_submit": False,
-        "exam_auto_submit": False,
         "login_timeout_seconds": 120, "answer_timeout": 45,
     }
 
@@ -2324,7 +2319,6 @@ class CourseMateGUI:
         self.answer_enabled_var.set(d["answer_enabled"])
         self.retry_var.set(d["retry_until_correct"])
         self.auto_submit_var.set(d["auto_submit"])
-        self.exam_auto_submit_var.set(d["exam_auto_submit"])
         self._toggle_answer_fields()
 
         # 开机自启是系统层面的，单独处理：只在当前确实开着时才去掉
@@ -2404,7 +2398,13 @@ class CourseMateGUI:
         text = "\n".join(rows)
         self.deps_label.configure(text=text.replace("  ", "").replace("\n", "   "))
         if self.answer_enabled_var.get():
-            key_state = "已填写" if self.api_key_var.get().strip() else "未填写（无法实际调用）"
+            env = environment_key_name(self.vendor_key(), self.base_url_var.get().strip())
+            if self.api_key_var.get().strip():
+                key_state = "已填写，使用当前服务商的密钥"
+            elif env and os.environ.get(env, "").strip():
+                key_state = f"使用环境变量 {env}"
+            else:
+                key_state = "未填写（无法实际调用）"
             text += f"\n\n当前 AI：{providers.get(self.vendor_key()).label}\nAPI Key：{key_state}"
         if missing:
             text += "\n\n" + self._dependency_repair_hint()
@@ -2582,7 +2582,6 @@ class CourseMateGUI:
             "answer_enabled": self.answer_enabled_var.get(),
             "retry_until_correct": self.retry_var.get(),
             "auto_submit": self.auto_submit_var.get(),
-            "exam_auto_submit": self.exam_auto_submit_var.get(),
             "provider": self.vendor_key(),
             "api_key": self.api_key_var.get().strip(),
             "api_keys": dict(self._provider_keys),
@@ -2659,7 +2658,6 @@ class CourseMateGUI:
         self.answer_enabled_var.set(cfg.answer_enabled)
         self.retry_var.set(cfg.retry_until_correct)
         self.auto_submit_var.set(cfg.auto_submit)
-        self.exam_auto_submit_var.set(cfg.exam_auto_submit)
         prov = providers.get(cfg.answer_provider)
         self.provider_var.set(prov.label)
         self._provider_keys = cfg.api_keys

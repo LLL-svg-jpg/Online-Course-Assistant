@@ -154,8 +154,6 @@ class ZhihuishuFusionAIAdapter(ZhihuishuAdapter):
 
     async def tune_playback(self, page, speed, mute):
         if self._media_running and await self._same_resource(page):
-            if mute:
-                await page.locator('#container video').evaluate_all('ns=>ns.forEach(v=>{v.muted=true;v.volume=0;})')
             await super().tune_playback(page, speed, mute)
 
     async def read_document(self, page, lesson, should_stop):

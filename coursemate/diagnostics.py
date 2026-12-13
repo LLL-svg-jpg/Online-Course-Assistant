@@ -27,12 +27,7 @@ KEYWORDS = ("video", "chapter", "lesson", "catalog", "catalogue", "item",
 _JS_COLLECT = """
 () => {
     const out = {
-        url: location.href,
-        title: document.title,
-        bodyText: (document.body ? document.body.innerText : '').slice(0, 600),
-        frames: [...document.querySelectorAll('iframe')].map(f => ({
-            src: (f.src || '').slice(0, 160), id: f.id, cls: f.className,
-        })).slice(0, 12),
+        frameCount: document.querySelectorAll('iframe').length,
         hasVideo: !!document.querySelector('video'),
         classCounts: [],
         repeatedGroups: [],
@@ -69,7 +64,6 @@ _JS_COLLECT = """
                 parentClass: (typeof parent.className === 'string'
                     ? parent.className : '').slice(0, 70),
                 tag: first.tagName,
-                sample: (first.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 70),
             });
         }
     });
@@ -102,18 +96,8 @@ async def dump_page_structure(page, candidates: tuple[str, ...] = (),
     w("Online Course Assistant 页面结构诊断")
     w(f"时间：{datetime.now():%Y-%m-%d %H:%M:%S}")
     w("=" * 70)
-    w(f"地址：{data.get('url', '')}")
-    w(f"标题：{data.get('title', '')}")
+    w(f"iframe 数量：{data.get('frameCount', 0)}")
     w(f"页面里有 <video> 元素：{'是' if data.get('hasVideo') else '否'}")
-    w()
-
-    frames = data.get("frames") or []
-    w(f"--- iframe（{len(frames)} 个）---")
-    for f in frames:
-        w(f"  id={f.get('id') or '-'}  class={f.get('cls') or '-'}")
-        w(f"     src={f.get('src') or '-'}")
-    if not frames:
-        w("  （无）")
     w()
 
     if candidates:
@@ -135,8 +119,6 @@ async def dump_page_structure(page, candidates: tuple[str, ...] = (),
             cls_sel = "." + ".".join(g["childClass"].split()) if g["childClass"] else "?"
             w(f"  {g['count']:>3} 个  {cls_sel}")
             w(f"          标签={g['tag']}  父级class={g['parentClass']}")
-            if g.get("sample"):
-                w(f"          首项文本：{g['sample']}")
     else:
         w("  （没找到明显的重复结构，可能页面还没加载完，或内容在 iframe 里）")
     w()
@@ -149,9 +131,6 @@ async def dump_page_structure(page, candidates: tuple[str, ...] = (),
     if not hits:
         w("  （无）")
     w()
-
-    w("--- 页面可见文字开头 ---")
-    w((data.get("bodyText") or "").strip()[:600] or "（空白，页面可能没加载出来）")
 
     try:
         out_dir = app_dir() / "runtime"

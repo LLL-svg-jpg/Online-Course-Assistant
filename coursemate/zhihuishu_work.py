@@ -1,6 +1,6 @@
 """智慧树共享课的平时测试/考试页（stuExamWeb）。
 
-平时测试可按章节或整个列表作答并提交；考试仍使用独立控制。
+平时测试可按章节或整个列表作答并提交，正式考试只允许手动交卷。
 """
 from __future__ import annotations
 
@@ -377,7 +377,11 @@ async def _save_work(page: Page, button, should_stop) -> bool:
 async def _submit_work(page: Page, label: str, should_stop) -> bool | None:
     if should_stop():
         return False
-    before_url = page.url
+    from .zhihuishu_assessment import SUBMISSION_WARNING
+    if "doexamination" in urlsplit(page.url).fragment.lower():
+        return False
+    success = page.get_by_text(re.compile(r"^(提交成功|已交卷|已提交|作业提交成功)$")).and_(page.locator(":visible"))
+    before = await success.count()
     button = page.get_by_role("button", name=re.compile(r"^(提交作业|提交|交卷|提交试卷)$")).first
     if not await button.count() or not await button.is_visible() or not await button.is_enabled():
         logger.warn("未找到明确提交按钮，保留页面供人工提交。")
@@ -400,7 +404,7 @@ async def _submit_work(page: Page, label: str, should_stop) -> bool | None:
                 break
             await asyncio.sleep(0.25)
         if await dialog.count():
-            if receipt is not None and re.search(r"还有\s*[1-9]\d*\s*道题未作答", await dialog.inner_text()):
+            if SUBMISSION_WARNING.search(await dialog.inner_text()):
                 cancel = dialog.get_by_role("button", name="取消", exact=True).first
                 if not await cancel.count() or not await cancel.is_visible() or should_stop():
                     return False
@@ -425,8 +429,7 @@ async def _submit_work(page: Page, label: str, should_stop) -> bool | None:
             if not receipt.done():
                 receipt.cancel()
             await asyncio.gather(receipt, return_exceptions=True)
-    text = (await page.locator("body").inner_text())[:1000]
-    if page.url != before_url or any(word in text for word in ("提交成功", "已交卷", "已提交")):
+    if await success.count() > before:
         logger.info(f"智慧树{label}页面显示已提交；请在成绩/结果页最终核对。", shift=True)
         return True
     else:
@@ -575,23 +578,22 @@ async def _study_work_round(page: Page, provider: AnswerProvider | None, cache: 
     logger.info(f"智慧树{label}本轮查看 {total} 题，确认选中 {answered} 题。", shift=True)
     if should_stop():
         return False
-    if auto_submit:
+    if auto_submit and not is_exam:
+        from .zhihuishu_assessment import submission_allowed
+        if not await submission_allowed(page, total) or await page.locator(ROW_SEL).count() != len(questions):
+            return False
         card_count = await page.locator(".answerCard_list ul li").count()
-        if not is_exam and paged and not final_saved and answered == total:
+        if paged and not final_saved and answered == total:
             final_saved = await _save_answer_cards(page, total)
         if should_stop():
             return False
         if (total == 0 or answered != total or card_count != total
-                or (paged and (is_exam or not final_saved))):
+                or (paged and not final_saved)):
             logger.warn("无法确认整卷题数与已答题数一致，取消自动提交。")
             if is_homework_url(page.url) and total > 0 and card_count == total and answered < total:
                 return None
-        else:
-            submitted = await _submit_work(page, label, should_stop)
-            if not is_exam:
-                return submitted
-        if not is_exam:
             return False
+        return await _submit_work(page, label, should_stop)
     else:
         logger.info("未自动交卷/提交，请在网页核对并人工操作。")
     return True

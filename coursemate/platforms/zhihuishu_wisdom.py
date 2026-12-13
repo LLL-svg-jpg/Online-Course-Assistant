@@ -12,6 +12,7 @@ from playwright.async_api import Error as PlaywrightError
 from ..answer.ai import match_option
 from ..answer.base import AnswerResult, Option, Question, visual_identity
 from ..logger import Logger
+from ..learning_resources import set_media_mute
 from ..zhihuishu_knowledge import KnowledgeFeedback
 from .base import Lesson, register
 from .zhihuishu import ZhihuishuAdapter, player_pointer
@@ -173,8 +174,7 @@ class ZhihuishuWisdomAdapter(ZhihuishuAdapter):
         if not await video.count():
             return
         # 静音不更改播放进度或平台计时；倍速只选择播放器公开提供的档位。
-        if mute:
-            await video.evaluate("v => { v.muted = true; v.volume = 0; }")
+        await set_media_mute(video, mute)
         option = page.locator(DRAWER + f' .speedList .speedTab[rate="{speed:g}"]')
         if not await option.count() or abs(await video.evaluate("v => v.playbackRate") - speed) < .01:
             return
@@ -409,7 +409,8 @@ class ZhihuishuWisdomAdapter(ZhihuishuAdapter):
         if should_stop() or not isinstance(result, AnswerResult) or result.empty:
             return "unconfirmed"
         current = await self._read_practice(page, question.index)
-        if current.fingerprint != question.fingerprint:
+        if (current.fingerprint != question.fingerprint or current.selected_keys
+                or await inputs.evaluate_all("ns => ns.some(n=>n.value)")):
             return "unconfirmed"
         keys = match_option(result, question) if question.is_choice else []
         answer_text = ""

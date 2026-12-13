@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from playwright.async_api import Error as PlaywrightError
 
 from ..logger import Logger
+from ..learning_resources import set_media_mute
 from .base import Lesson, register
 from .zhihuishu import ZhihuishuAdapter, player_pointer
 
@@ -250,7 +251,8 @@ class ZhihuishuSmartAdapter(ZhihuishuAdapter):
         return True
 
     async def tune_playback(self, page, speed, mute):
-        return None
+        if self._media_running:
+            await set_media_mute(page.locator(".preview-content video:visible"), mute)
 
     async def get_progress(self, page):
         return await page.locator(".preview-content video:visible").evaluate_all("""ns => {

@@ -18,6 +18,7 @@ from .logger import Logger
 from .zhihuishu_knowledge import KnowledgeFeedback
 
 logger = Logger()
+SUBMISSION_WARNING = re.compile(r'未(?:作|回)?答|漏[题答]|还有.*题.*未|期末考试|期中考试|正式考试')
 SMART_HOSTS = {'smartcoursestudent.zhihuishu.com', 'ai-smart-course-student-pro.zhihuishu.com'}
 COURSE_HOSTS = {'fusioncourseh5.zhihuishu.com', 'studywisdomh5.zhihuishu.com'}
 
@@ -160,10 +161,8 @@ async def read_question(row, layout, index=0, capture=True):
             if await selected(option):
                 chosen.append(key)
     blanks = await row.locator(layout.inputs).count() if qtype == 'fill' else 0
-    if blanks > 1:
-        stem += f'\n[共{blanks}空，请在 text 中按顺序返回 JSON 字符串数组]'
     return Question(stem, options, qtype=qtype, context='chapter', index=index,
-                    selected_keys=chosen, visual_id=await visual_identity(row),
+                    selected_keys=chosen, blank_count=blanks, visual_id=await visual_identity(row),
                     image_data_url=(await question_image(row) or '') if capture else '')
 
 
@@ -181,8 +180,16 @@ def plain_fraction(value):
 
 
 def blank_values(text, count):
-    if count == 1:
+    if count == 1 and '###' not in text:
         values = [text.strip()]
+        if text.strip().startswith('['):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                pass
+            else:
+                if isinstance(parsed, list) and all(isinstance(v, str) for v in parsed):
+                    values = parsed
     else:
         try:
             values = json.loads(text)
@@ -199,12 +206,13 @@ async def input_values(inputs):
 
 
 async def fill_question(row, layout, question, result):
-    if (await read_question(row, layout, capture=False)).fingerprint != question.fingerprint:
+    current = await read_question(row, layout, capture=False)
+    if current.fingerprint != question.fingerprint or current.selected_keys:
         return False
     if question.qtype == 'fill':
         inputs = row.locator(layout.inputs)
         values = blank_values(result.text, await inputs.count())
-        if not values:
+        if not values or any(await input_values(inputs)):
             return False
         for node, value in zip(await inputs.all(), values):
             await node.fill(value, timeout=3000)
@@ -253,7 +261,42 @@ async def solve_row(row, layout, provider, cache, feedback, should_stop):
     return await fill_question(row, layout, q, answer)
 
 
-async def solve_questions(page, provider, cache, feedback, should_stop):
+async def is_submit_button(button):
+    return await button.evaluate("e=>/交卷|提交|完成作答/.test([e.innerText,e.value,e.getAttribute('aria-label')].join(' '))")
+
+
+async def submission_allowed(page, answered):
+    text = await page.locator('body').inner_text()
+    if re.search(r'期末考试|期中考试|正式考试', text):
+        logger.info('正式考试请核对后手动交卷。')
+        return False
+    totals = re.findall(r'(?:共|总计|合计)\s*(\d+)\s*(?:道|小)?题', text)
+    if not answered or any(int(n) != answered for n in totals):
+        logger.warn('已答题数与页面总数不符，保留页面，不自动提交。')
+        return False
+    return True
+
+
+async def assessment_complete(page, layout, answered, visible):
+    rows = page.locator(layout.row + ':visible')
+    if layout.row == '.exam-item .question-item' and await page.locator('.exam-item:visible:not(:has(.question-item:visible))').count():
+        return False
+    if not visible or await rows.count() != visible or not await submission_allowed(page, answered):
+        return False
+    for row in await rows.all():
+        q = await read_question(row, layout, capture=False)
+        if not q.stem:
+            return False
+        if q.qtype == 'fill':
+            values = await input_values(row.locator(layout.inputs))
+            if not values or not all(value.strip() for value in values):
+                return False
+        elif not q.selected_keys:
+            return False
+    return True
+
+
+async def solve_questions(page, provider, cache, feedback, should_stop, *, check_submit=False):
     await page.locator(','.join(x.row + ':visible' for x in LAYOUTS)).first.wait_for(state='visible', timeout=20000)
     layout = await find_layout(page)
     if layout is None or await page.locator('[mode="REVIEW_MODE"]').count():
@@ -287,8 +330,12 @@ async def solve_questions(page, provider, cache, feedback, should_stop):
             row = rows.nth(index) if await rows.count() == total else rows.first
             if not await solve_row(row, layout, provider, cache, feedback, should_stop):
                 return False
+        if check_submit:
+            return (await cards.count() == total
+                    and await assessment_complete(page, layout, total, await rows.count()))
         return True
     seen = set()
+    answered = 0
     training = assessment_kind(page.url) == 'training'
     for _ in range(500):
         if should_stop():
@@ -303,9 +350,11 @@ async def solve_questions(page, provider, cache, feedback, should_stop):
                 continue
             if not await solve_row(row, layout, provider, cache, feedback, should_stop):
                 return False
+        answered += len(identity)
         nxt = page.locator(layout.next + ':visible') if layout.next else page.get_by_role('button', name='下一题', exact=True)
-        if not await nxt.count() or not await nxt.first.is_enabled():
-            return True
+        if (not await nxt.count() or not await nxt.first.is_enabled()
+                or await is_submit_button(nxt.first)):
+            return not check_submit or await assessment_complete(page, layout, answered, len(identity))
         await nxt.first.click(timeout=3000)
         for _ in range(40):
             if should_stop():
@@ -343,6 +392,10 @@ async def submit_questions(page, should_stop):
     if should_stop() or await buttons.count() != 1:
         return False
     receipts = []
+    success = page.locator('.el-message--success:visible, .submit-success:visible').filter(
+        has_text=re.compile(r'^(提交成功|交卷成功|作业提交成功|试卷已提交成功)[！!。]?$'))
+    before = await success.count()
+    previous_rate = await mastery_rate(page)
 
     async def receipt(response):
         path = urlsplit(response.url)
@@ -353,8 +406,8 @@ async def submit_questions(page, should_stop):
         try:
             data = await response.json()
             if isinstance(data, dict):
-                receipts.append((str(data.get('code')) in ('0', '200') or data.get('success') is True)
-                                and data.get('success') is not False)
+                receipts.append(response.ok and (str(data.get('code')) in ('0', '200') or data.get('success') is True)
+                                and data.get('success') is not False and data.get('data') is not False)
         except (PlaywrightError, ValueError):
             pass
 
@@ -367,17 +420,17 @@ async def submit_questions(page, should_stop):
             dialog = page.locator('.el-message-box:visible, [role="dialog"]:visible')
             if await dialog.count():
                 content = ' '.join(await dialog.all_inner_texts())
-                if re.search(r'未答|漏题|还有.*题.*未', content):
+                if SUBMISSION_WARNING.search(content):
                     return False
                 confirm = dialog.get_by_role('button', name=re.compile(r'^(确定|确认|确认提交|确定交卷)$'))
                 if await confirm.count() == 1:
                     await confirm.click(timeout=3000)
                     await dialog.wait_for(state='hidden', timeout=3000)
-            visible = page.locator('.el-message--success:visible, .submit-success:visible').filter(
-                has_text=re.compile(r'提交成功|交卷成功|保存成功'))
             if receipts:
                 return receipts[0]
-            if await visible.count() or await mastery_rate(page) is not None:
+            if await success.count() > before:
+                return True
+            if previous_rate is None and assessment_kind(page.url) == 'result' and await mastery_rate(page) is not None:
                 return True
             await asyncio.sleep(.1)
         logger.warn('新版测评未取得网站提交回执，保留现场。')
@@ -405,8 +458,7 @@ async def read_preview(page, feedback, cache):
         explanation = ' '.join(await row.locator('.jie-xi .html-v-analysis:visible, .analysis-content:visible').all_inner_texts())
         if qtype == 'fill' and stem:
             blanks = await row.locator('.fillAnswer li').count()
-            if blanks > 1:
-                q.stem += f'\n[共{blanks}空，请在 text 中按顺序返回 JSON 字符串数组]'
+            q.blank_count = blanks
             text = re.sub(r'^(参考答案|正确答案)\s*[：:]\s*', '', answer).strip()
             values = await input_values(row.locator('.fillAnswer input, .fillAnswer textarea'))
             if values and all(values) and wrong:
@@ -467,14 +519,14 @@ async def run_assessment(page, config, provider, cache, should_stop, practice=Fa
             if await retry.count() != 1:
                 return False
             await retry.click(timeout=3000)
-        if not await solve_questions(page, provider, cache, feedback, should_stop):
+        manual = kind in ('campus-homework', 'campus-exam', 'training')
+        auto = not manual and kind != 'exam' and (config.auto_submit or practice and config.retry_until_correct)
+        if not await solve_questions(page, provider, cache, feedback, should_stop, check_submit=auto):
             return False
-        if kind in ('campus-homework', 'campus-exam', 'training'):
+        if manual:
             logger.info('已处理当前页面可识别的题目，保留页面供核对。')
             return True
-        formal = kind == 'exam' or bool(await page.get_by_text(re.compile(r'期末考试|正式考试')).count())
-        auto = config.exam_auto_submit if formal else config.auto_submit or practice and config.retry_until_correct
-        if not auto:
+        if not auto or assessment_kind(page.url) in ('exam', 'campus-exam'):
             logger.info('新版测评已填写，按设置保留页面供检查和提交。')
             return False
         if not await submit_questions(page, should_stop):

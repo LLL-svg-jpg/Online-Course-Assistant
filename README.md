@@ -2,7 +2,7 @@
 
 **Windows 网课助手 · 智慧树 / 超星学习通 / 智慧职教**
 
-当前版本：**v1.1.5**。
+当前版本：**v1.1.6**。
 
 [![最新版本](https://img.shields.io/github/v/release/LLL-svg-jpg/Online-Course-Assistant)](https://github.com/LLL-svg-jpg/Online-Course-Assistant/releases/latest)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6)
@@ -46,7 +46,7 @@ A Windows online course assistant for Zhihuishu, Chaoxing and ICVE, with per-cou
 | 智慧职教（ICVE） | 学习空间、AI 课、MOOC、学习中心与资源库等已适配页面；视频/音频、部分课件及作业测评 |
 
 - **页面要求**：填写具体课程或资源地址，仅支持已适配的页面结构。
-- **答题规则**：独立测试无 AI Key 且无题库参考时保留题目；正式考试默认不自动交卷。
+- **答题规则**：独立测试无 AI Key 且无题库参考时保留题目；平时测试答完可自动提交，正式考试仅由用户手动交卷。
 - **答题开关**：关闭“启用自动答题”可停用自动作答，弹题答错重试另有独立开关。
 - **人工处理**：未知验证、未识别的阅读器、直播、仿真、数字教材及 `study/v2` 等页面。
 - **完成与计分**：播放、提交或问答发布成功不等于已计分，最终以平台记录为准。

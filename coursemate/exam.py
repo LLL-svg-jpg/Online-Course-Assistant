@@ -12,6 +12,7 @@ from .answer.ai import match_option
 from .answer.base import AnswerProvider, AnswerResult, Option, Question, visual_identity
 from .answer.cache import AnswerCache
 from .logger import Logger
+from .zhihuishu_assessment import is_submit_button
 from .course_work import LAYOUTS,control_values,fill_work_question,read_work_question,text_controls
 
 logger = Logger()
@@ -132,7 +133,7 @@ async def fill_exam_answer(page: Page, question: Question, keys: list[str], numb
         logger.warn(f"考试本轮第 {number or question.index + 1} 题选中状态无法确认，保留页面供人工检查。")
         return False
     save = row.locator('[onclick*="saveQuestion"]').first
-    if await save.count() and await save.is_visible():
+    if await save.count() and await save.is_visible() and not await is_submit_button(save):
         await save.click(timeout=3000)
     hidden = row.locator('input[type="hidden"][name^="answer"]:not([name^="answertype"])')
     if await hidden.count() and not any([
@@ -202,16 +203,13 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
         return False
     logger.info("已识别学习通独立考试。AI 仅作答一次，不执行换答案试错。", shift=True)
     total_seen = 0
-    all_answered = True
     seen_pages: set[tuple[str, ...]] = set()
-    paged = False
     for _ in range(300):
         if should_stop():
             return False
         before = await extract_exam_questions(page, capture_image=bool(provider))
         signature = tuple(q.fingerprint for q in before)
         if not signature:
-            all_answered = False
             logger.warn("考试题目结构无法识别，已停止翻页，保留页面供人工检查。")
             break
         if signature in seen_pages:
@@ -220,17 +218,16 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
         seen_pages.add(signature)
         answered, count = await _answer_visible(page, before, provider, cache, use_cache, total_seen)
         total_seen += count
-        all_answered &= answered == count
         next_button = page.locator(NEXT_SEL).first
         if (count != 1 or not await next_button.count()
-                or not await next_button.is_visible() or not await next_button.is_enabled()):
+                or not await next_button.is_visible() or not await next_button.is_enabled()
+                or await is_submit_button(next_button)):
             if count == 1 and answered:
                 await asyncio.sleep(0.8)
                 final_state = await extract_exam_questions(page, capture_image=False)
                 text_ready=bool(final_state and final_state[0].qtype=='fill' and all(await control_values(await text_controls(page.locator(QUESTION_SEL).first))))
                 if not final_state or not (final_state[0].selected_keys or text_ready):
                     logger.warn(f"考试本轮第 {total_seen} 题页面选项未保持选中，请人工补答。")
-                    all_answered = False
                 else:
                     hidden = page.locator(QUESTION_SEL).first.locator(
                         'input[type="hidden"][name^="answer"]:not([name^="answertype"])'
@@ -240,9 +237,7 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
                         for i in range(await hidden.count())
                     ]):
                         logger.warn(f"考试本轮第 {total_seen} 题选项可见，但答案字段仍为空，请人工确认保存。")
-                        all_answered = False
             break
-        paged = True
         await next_button.click(timeout=3000)
         for _ in range(20):
             if should_stop():
@@ -253,24 +248,7 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
                 break
         else:
             logger.warn("点击下一题后题目未变化，已停止，防止重复作答。")
-            all_answered = False
             break
     logger.info(f"考试本轮已查看 {total_seen} 题；请在浏览器核对后手动交卷。", shift=True)
-    if auto_submit:
-        page_text = await page.locator("body").inner_text()
-        declared = re.search(r"(?:共|总计)\s*(\d+)\s*题", page_text)
-        declared_total = int(declared.group(1)) if declared else 0
-        if paged or not all_answered or total_seen == 0 or declared_total != total_seen:
-            logger.warn("未能确认整卷所有题目均已作答，自动交卷已取消。")
-        else:
-            button = page.locator('[onclick*="btnBlueSubmit"]').first
-            if not await button.count():
-                button = page.get_by_text(
-                    re.compile(r"^(提交交卷|提交试卷|去交卷|交卷)$")
-                ).first
-            if await button.count() and await button.is_visible():
-                await button.click(timeout=3000)
-                logger.warn("已点击交卷按钮；如平台还有确认弹窗，需人工确认。")
-            else:
-                logger.warn("未找到明确的交卷按钮，未自动提交。")
+
     return True

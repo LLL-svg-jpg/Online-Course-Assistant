@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 
 from ..logger import Logger
@@ -59,6 +60,8 @@ SYSTEM_PROMPT = """你是一名协助完成网络课程随堂练习的助教。�
 
 def _render(question: Question) -> str:
     lines = [f"题型：{question.qtype}", f"题目：{question.stem.strip()}"]
+    if question.blank_count > 1:
+        lines.append(f"共{question.blank_count}空，请在 text 中按顺序返回 JSON 字符串数组。")
     if question.options:
         lines.append("选项：")
         lines.extend(f"  {opt.key}. {opt.text}" for opt in question.options)
@@ -77,6 +80,11 @@ def _image_parts(question: Question) -> tuple[str, str] | None:
 
 
 def _to_result(payload: dict, source: str) -> AnswerResult:
+    if not isinstance(payload, dict) or any(
+        not isinstance(payload.get(key) or [], (list, str)) for key in ("option_keys", "option_texts")
+    ):
+        logger.warn("AI 未返回有效的答案对象，本题留空。")
+        return AnswerResult()
     try:
         confidence = float(payload.get("confidence", 0.0))
     except (TypeError, ValueError):
@@ -86,11 +94,19 @@ def _to_result(payload: dict, source: str) -> AnswerResult:
     return AnswerResult(
         option_keys=keys,
         option_texts=texts,
-        text=str(payload.get("text", "") or "").strip(),
+        text=(json.dumps(payload["text"], ensure_ascii=False) if isinstance(payload.get("text"), list)
+              else str(payload.get("text", "") or "").strip()),
         confidence=min(max(confidence, 0.0), 1.0),
         reasoning=str(payload.get("reasoning", "") or "").strip(),
         source=source,
     )
+
+
+def _timed_out(usage) -> AnswerResult:
+    if usage:
+        usage.timeouts += 1
+    logger.warn("AI 单题请求超时，本题留空。")
+    return AnswerResult()
 
 
 class AnthropicProvider(AnswerProvider):
@@ -114,6 +130,7 @@ class AnthropicProvider(AnswerProvider):
             os.environ["HTTPS_PROXY"] = proxy
             os.environ["HTTP_PROXY"] = proxy
         self._client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout)
+        self.timeout = timeout
         self.model = model
         self.effort = effort
 
@@ -132,16 +149,17 @@ class AnthropicProvider(AnswerProvider):
         if usage:
             usage.requests += 1
         try:
-            response = await self._client.messages.create(
-                model=self.model,
-                max_tokens=16000,
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": content}],
-                output_config={
-                    "effort": self.effort,
-                    "format": {"type": "json_schema", "schema": ANSWER_SCHEMA},
-                },
-            )
+            async with asyncio.timeout(self.timeout):
+                response = await self._client.messages.create(
+                    model=self.model,
+                    max_tokens=16000,
+                    system=SYSTEM_PROMPT,
+                    messages=[{"role": "user", "content": content}],
+                    output_config={
+                        "effort": self.effort,
+                        "format": {"type": "json_schema", "schema": ANSWER_SCHEMA},
+                    },
+                )
         except a.BadRequestError as exc:
             logger.error(f"AI 请求被拒绝（可能是模型名或参数不对）：{Logger.summarize(exc)}")
             return AnswerResult()
@@ -154,9 +172,9 @@ class AnthropicProvider(AnswerProvider):
         except a.APIStatusError as exc:
             logger.error(f"AI 服务返回错误 {exc.status_code}：{Logger.summarize(exc)}")
             return AnswerResult()
-        except a.APIConnectionError as exc:
-            if usage and isinstance(exc, a.APITimeoutError):
-                usage.timeouts += 1
+        except (TimeoutError, a.APIConnectionError) as exc:
+            if isinstance(exc, (TimeoutError, a.APITimeoutError)):
+                return _timed_out(usage)
             logger.error(f"AI 网络连接失败：{Logger.summarize(exc)}")
             return AnswerResult()
 
@@ -199,6 +217,7 @@ class OpenAICompatProvider(AnswerProvider):
         if proxy:
             kwargs["proxy"] = proxy
         self._client = httpx.AsyncClient(**kwargs)
+        self.timeout = timeout
         self.model = model
 
     async def solve(self, question: Question) -> AnswerResult:
@@ -228,20 +247,24 @@ class OpenAICompatProvider(AnswerProvider):
         if usage:
             usage.requests += 1
         try:
-            resp = await self._client.post("/chat/completions", json=body)
+            async with asyncio.timeout(self.timeout):
+                resp = await self._client.post("/chat/completions", json=body)
             resp.raise_for_status()
             data = resp.json()
-            if usage and isinstance(data.get("usage"), dict):
+            if usage and isinstance(data, dict) and isinstance(data.get("usage"), dict):
                 usage.add_tokens(data["usage"].get("total_tokens"))
             content = data["choices"][0]["message"]["content"]
+            if not isinstance(content, str) or not content.strip():
+                logger.warn("AI 返回内容为空或格式异常，本题留空。")
+                return AnswerResult()
             return _to_result(json.loads(content), "ai")
         except httpx.HTTPStatusError as exc:
             logger.error(f"AI 服务返回 {exc.response.status_code}：{exc.response.text[:120]}")
-        except httpx.RequestError as exc:
-            if usage and isinstance(exc, httpx.TimeoutException):
-                usage.timeouts += 1
+        except (TimeoutError, httpx.RequestError) as exc:
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                return _timed_out(usage)
             logger.error(f"AI 网络请求失败：{Logger.summarize(exc)}")
-        except (KeyError, IndexError, json.JSONDecodeError) as exc:
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
             logger.warn(f"AI 返回结构异常：{Logger.summarize(exc)}")
         return AnswerResult()
 

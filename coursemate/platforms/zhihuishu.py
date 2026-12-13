@@ -16,6 +16,7 @@ from playwright.async_api import BrowserContext, Error as PlaywrightError, Page
 
 from ..answer.base import AnswerResult, Option, Question, visual_identity
 from ..logger import Logger
+from ..learning_resources import set_media_mute
 from .base import Lesson, PlatformAdapter, register
 
 logger = Logger()
@@ -764,8 +765,7 @@ class ZhihuishuAdapter(PlatformAdapter):
             video = page.locator("video").first
             if not await video.count():
                 return
-            if self.is_mooc and mute:
-                await video.evaluate("v => { v.muted = true; v.volume = 0; }")
+            await set_media_mute(video, mute)
             current = await video.evaluate("v => v.playbackRate")
             if abs(current - speed) < 0.01:
                 return

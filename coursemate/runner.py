@@ -245,7 +245,7 @@ async def study_course(
         dump = await dump_page_structure(page, candidates, "lessons")
         if dump:
             logger.error(f"已导出页面结构：{dump}")
-            logger.error("把这个文件发给作者，就能补上对应的适配。")
+            logger.error("诊断文件仅用于排查页面结构，分享前请检查是否含个人信息。")
         logger.info("常见原因：① 地址不是视频播放页 ② 登录未生效 ③ 平台改版。")
         return False
 
@@ -615,7 +615,8 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                         logger.warn('整卷预览入口未打开预览页面，保留页面供核对。')
                         processed = False
                     else:
-                        processed=await watch_address(run_work(page,config,provider,cache if config.answer_cache else None,should_stop),None,should_stop)
+                        processed=await watch_address(run_work(page,config,provider,cache if config.answer_cache else None,
+                            should_stop,auto_submit=False if work=='exam' else None),None,should_stop)
                     studied_any=studied_any or processed
                     completed=completed and processed
                     retain_failure_page=True
@@ -624,7 +625,10 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                     continue
                 if kind:
                     handler = run_mastery_panel if kind == 'panel' else run_assessment
-                    if not await watch_address(handler(
+                    if kind in ('exam','campus-exam') and assessment_kind(page.url) != kind:
+                        logger.warn("考试入口已跳转，保留页面供人工核对。")
+                        completed = False
+                    elif not await watch_address(handler(
                         page, config, provider, cache if config.answer_cache else None, should_stop
                     ), None, should_stop):
                         completed = False
@@ -657,7 +661,7 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                         continue
                     processed = await study_work(
                         page, provider, cache, config.answer_cache,
-                        config.exam_auto_submit if "doexamination" in url.lower()
+                        False if "doexamination" in url.lower()
                         else config.auto_submit, should_stop,
                     )
                     if processed:
@@ -680,7 +684,7 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                     try:
                         exam_processed = await study_exam(
                             page, url, provider, cache, config.answer_cache,
-                            config.exam_auto_submit, should_stop,
+                            False, should_stop,
                         )
                     except Exception as exc:
                         logger.error(f"独立考试处理未完成：{Logger.summarize(exc)}")

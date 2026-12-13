@@ -89,6 +89,7 @@ class Question:
     # 网站已给出的错题反馈，仅作为 AI 重答依据，不参与题目身份。
     feedback: str = ""
     visual_id: str | None = None
+    blank_count: int = 0
 
     @property
     def image_identity(self) -> str:
@@ -118,7 +119,7 @@ class Question:
     @property
     def fingerprint(self) -> str:
         """页面回读还须核对选项顺序，避免切题后沿用原来的字母。"""
-        data = [question_stem(self.stem), self.qtype,
+        data = [question_stem(self.stem), self.qtype, self.blank_count,
                 [(o.key, self.option_identity(o.text)) for o in self.options], self.image_identity]
         return hashlib.sha256(json.dumps(data).encode()).hexdigest()[:32]
 

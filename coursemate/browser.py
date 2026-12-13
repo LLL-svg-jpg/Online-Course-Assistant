@@ -82,7 +82,7 @@ async def launch(p: Playwright, config: Config,
         # 关掉"Chrome 正受到自动测试软件的控制"提示条，它本身就是特征
         "--disable-blink-features=AutomationControlled",
         "--disable-infobars",
-        "--mute-audio" if config.mute else "--no-default-browser-check",
+        "--no-default-browser-check",
     ]
     if config.maximize:
         # 注意：--start-maximized 与 --window-size 互斥，同时给会互相打架
@@ -148,6 +148,14 @@ async def open_context(browser, config: Config,
     # 必须在 new_page 之前注入，才能覆盖页面自身脚本执行前的时机
     await context.add_init_script(STEALTH_JS)
     await context.add_init_script(VISIBILITY_JS)
+    if getattr(config, "mute", False):
+        from .learning_resources import MEDIA_MUTE
+
+        # 启动参数静音不能在运行中解除，改为在首次播放时设置媒体静音。
+        await context.add_init_script("""document.addEventListener('play', e=>{
+            if(window.__coursemateMute!==false && e.target instanceof HTMLMediaElement)
+                ("""+MEDIA_MUTE+""")(e.target,true);
+        },true)""")
 
     page = await context.new_page()
     # 主循环用超长超时，具体任务里再临时收紧。

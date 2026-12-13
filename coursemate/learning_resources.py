@@ -22,11 +22,33 @@ async def media_status(media):
     return await media.evaluate_all("ns=>[ns[0]?.ended ?? false, ns[0]?.error?.code ?? 0]")
 
 
+# 只恢复由本程序改变的媒体状态，用户在静音期间调过的音量优先。
+MEDIA_MUTE = """(v,mute)=>{
+    if(mute){
+        v.__coursemateSound ??= [v.muted,v.volume];
+        v.muted=true;
+        v.volume=0;
+    }else if(v.__coursemateSound){
+        const [muted,volume]=v.__coursemateSound;
+        if(v.muted && v.volume===0){v.volume=volume;v.muted=muted}
+        delete v.__coursemateSound;
+    }
+}"""
+
+
+async def set_media_mute(media,mute):
+    await media.evaluate_all("""(nodes,mute)=>{
+        window.__coursemateMute=mute;
+        nodes.forEach(v=>("""+MEDIA_MUTE+""")(v,mute));
+    }""",mute)
+
+
 async def tune_media(frame,speed,mute):
-    await frame.locator('video,audio').evaluate_all("""(ns,[speed,mute])=>ns.forEach(v=>{
+    media=frame.locator('video,audio')
+    await set_media_mute(media,mute)
+    await media.evaluate_all("""(ns,speed)=>ns.forEach(v=>{
         if(Math.abs(v.playbackRate-speed)>.01)v.playbackRate=speed;
-        if(mute){v.muted=true;v.volume=0}
-    })""",[speed,mute])
+    })""",speed)
 
 
 async def read_surface(frame,should_stop):

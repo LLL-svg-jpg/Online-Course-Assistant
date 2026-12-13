@@ -67,14 +67,14 @@ enabled = {answer_enabled}
 # 开启后进入自动尝试；学习通缺少可靠反馈，可能首次提交后即停止；智慧职教弹题尚未适配。
 # 关闭则只填一次，是否提交由 auto_submit 控制。
 retry_until_correct = {retry_until_correct}
-# 仅在 retry_until_correct = false 时生效：是否提交那唯一一次作答
+# 平时测验答完后自动提交，视频弹题只在关闭重试时使用此开关
 auto_submit = {auto_submit}
-# 独立考试默认由人工交卷，与章节测验开关互不影响
-exam_auto_submit = {exam_auto_submit}
+# 正式考试只允许手动交卷，保留旧版兼容字段
+exam_auto_submit = false
 # anthropic / deepseek / qwen / zhipu / moonshot / doubao
 # / siliconflow / baichuan / minimax / openai_compatible
 provider = "{provider}"
-# API Key。留空则回落到环境变量 ANTHROPIC_API_KEY / OPENAI_API_KEY
+# 仅 Anthropic 和 OpenAI 官方接口可使用对应的环境变量，其他接口请单独填写密钥
 api_key = "{api_key}"
 model = "{model}"
 # 除 anthropic 外都必填。图形界面选服务商时会自动带出
@@ -175,7 +175,6 @@ def dump_config(data: dict[str, Any]) -> str:
         answer_enabled=_bool(data.get("answer_enabled", True)),
         retry_until_correct=_bool(data.get("retry_until_correct", True)),
         auto_submit=_bool(data.get("auto_submit", False)),
-        exam_auto_submit=_bool(data.get("exam_auto_submit", False)),
         provider=_esc(data.get("provider", "anthropic")),
         api_key=_esc(data.get("api_key", "")),
         api_keys=api_keys,

@@ -52,7 +52,9 @@ class IcveExtendedAdapter(IcveAdapter):
             title=page.locator('.header-banner .kcinfo .kc-xx h4 > span[title]')
             return await title.count()==1 and bool((await title.inner_text()).strip())
         if mode_for(page.url):
+            if await page.locator('input[type=password]:visible').count():return False
             for frame in page.frames:
+                if work_kind(page.url) and await frame.locator('.question-item:visible .question-name .html-content-box:visible').count():return True
                 if await frame.locator('.header-banner .kcinfo,.s_point[itemtype],.np-section-level-3,.h_cells,.coursePreviewIndex,.classroom_activities,.guide,.teach,.content-item,.q_content,.subjectDet').count():return True
             return False
         return await super().is_logged_in(page)
@@ -225,8 +227,13 @@ class IcveExtendedAdapter(IcveAdapter):
             return await node.get_attribute('id') if await node.count()==1 else ''
         if self.mode in ('mooc','mooc-old'):
             scope=await self._scope(page)
-            node=scope.locator('.s_point.s_pointerct' if self.mode=='mooc' else 'li.np-section-level-3.active')
-            return (await node.get_attribute('id')) if await node.count()==1 else ''
+            selector='.s_point[itemtype]' if self.mode=='mooc' else 'li.np-section-level-3'
+            active='s_pointerct' if self.mode=='mooc' else 'active'
+            return await scope.locator(selector).evaluate_all("""(nodes,cls)=>{
+                const selected=nodes.filter(n=>n.classList.contains(cls));
+                if(selected.length!==1)return '';
+                return selected[0].id || String(nodes.indexOf(selected[0]));
+            }""",active)
         return self._selected
 
     async def enter_lesson(self,page,lesson):
@@ -261,8 +268,8 @@ class IcveExtendedAdapter(IcveAdapter):
         return False
 
     async def study_unit(self,page,lesson,clock,config,provider,cache,should_stop):
-        if lesson.handle.get('kind')=='exam' and not config.exam_auto_submit:
-            logger.warn('此目录项为考试，未启用考试交卷，保留人工进入。')
+        if lesson.handle.get('kind')=='exam':
+            logger.warn('此目录项为正式考试，请手动进入并交卷。')
             return 'unconfirmed'
         if should_stop() or not await self.enter_lesson(page,lesson):return 'unconfirmed'
         frame=self._frame

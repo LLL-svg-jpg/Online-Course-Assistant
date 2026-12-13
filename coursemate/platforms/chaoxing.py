@@ -779,22 +779,15 @@ class ChaoxingAdapter(PlatformAdapter):
         chapter = await self._chapter_test_frame(page)
         if chapter is not None:
             try:
-                async def submitted() -> bool:
-                    active = page.locator(f"{self.CATALOG_SEL}.posCatalog_active .jobUnfinishCount").first
-                    if await active.count() and await active.evaluate("n=>n.value ?? n.getAttribute('value')") == "0":
-                        return True
-                    current = await self._chapter_test_frame(page)
-                    return current is not None and bool(await current.locator(
-                        ".TiMu.newTiMu.ans-cc .newAnswerBx"
-                    ).count())
-
                 before_answered, before_total = await self._chapter_answered_count(chapter)
                 if not before_answered:
                     logger.warn("章节测验没有可保存的答案，已取消保存/提交。")
                     return False
-                if auto_submit and before_answered != before_total:
-                    logger.warn("章节测验仍有空题，只能暂存，不能正式提交。")
-                    return False
+                if auto_submit:
+                    from ..zhihuishu_assessment import SUBMISSION_WARNING, submission_allowed
+                    if before_answered != before_total or not await submission_allowed(chapter, before_total):
+                        logger.warn("章节测验仍有空题或题数未确认，只能暂存。")
+                        return False
                 if not auto_submit:
                     save = chapter.locator(".btnSave").first
                     if not await save.count() or not await save.is_visible():
@@ -837,11 +830,27 @@ class ChaoxingAdapter(PlatformAdapter):
                 if not await button.count() or not await button.is_visible():
                     logger.warn("章节测验未找到可用的提交按钮。")
                     return False
-                confirmed = False
+                async def result_state() -> tuple[bool, int]:
+                    active = page.locator(f"{self.CATALOG_SEL}.posCatalog_active .jobUnfinishCount").first
+                    finished = bool(await active.count() and await active.evaluate("n=>n.value ?? n.getAttribute('value')") == "0")
+                    current = await self._chapter_test_frame(page)
+                    results = await current.locator(".TiMu.newTiMu.ans-cc .newAnswerBx:visible").count() if current else 0
+                    return finished, results
+
+                was_finished, previous_results = await result_state()
+
+                async def submitted() -> bool:
+                    finished, results = await result_state()
+                    return (finished and not was_finished) or results > previous_results
+
+                confirmed = blocked = False
                 validation_status = None
                 async def on_dialog(dialog) -> None:
-                    nonlocal confirmed
-                    if dialog.type == "confirm" and "提交" in dialog.message:
+                    nonlocal confirmed, blocked
+                    if SUBMISSION_WARNING.search(dialog.message):
+                        blocked = True
+                        await dialog.dismiss()
+                    elif dialog.type == "confirm" and "提交" in dialog.message:
                         await dialog.accept()
                         confirmed = True
                     else:
@@ -867,11 +876,15 @@ class ChaoxingAdapter(PlatformAdapter):
                 try:
                     await button.click(timeout=5000)
                     for _ in range(20):
+                        if blocked:
+                            return False
                         if confirmed or await submitted():
                             break
                         popup = page.locator("#workpop").first
                         if await popup.is_visible():
                             prompt = (await popup.locator("#popcontent").inner_text()).strip()
+                            if SUBMISSION_WARNING.search(prompt):
+                                return False
                             ok = popup.locator("#popok").first
                             if "提交" in prompt and (await ok.inner_text()).strip() in (
                                 "提交", "确定", "确认", "确认提交", "确定提交"
@@ -886,6 +899,8 @@ class ChaoxingAdapter(PlatformAdapter):
                                     popup = frame.locator(selector).first
                                     if not await popup.count() or "提交" not in await popup.inner_text():
                                         continue
+                                    if SUBMISSION_WARNING.search(await popup.inner_text()):
+                                        return False
                                     controls = popup.locator("#popok, .layui-layer-btn0, button, a")
                                     for index in range(await controls.count()):
                                         control = controls.nth(index)

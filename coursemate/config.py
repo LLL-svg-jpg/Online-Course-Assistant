@@ -19,6 +19,16 @@ SPEED_MIN, SPEED_MAX = 0.5, 2.0
 SPEED_MAX_UNLOCKED = 4.0
 
 
+def environment_key_name(provider: str, base_url: str) -> str:
+    from .providers import get
+
+    if provider == "anthropic":
+        return "ANTHROPIC_API_KEY"
+    if provider == "openai" and (not base_url or base_url.rstrip("/") == get("openai").base_url):
+        return "OPENAI_API_KEY"
+    return ""
+
+
 class ConfigError(Exception):
     pass
 
@@ -329,8 +339,8 @@ class Config:
 
     @property
     def exam_auto_submit(self) -> bool:
-        """独立考试单独控制，绝不继承章节测验的自动提交开关。"""
-        return bool(self._get_live("answer", "exam_auto_submit", False))
+        """旧配置即使启用了自动交卷，正式考试也只允许人工提交。"""
+        return False
 
     @property
     def retry_until_correct(self) -> bool:
@@ -364,8 +374,8 @@ class Config:
         if key:
             return key
         # 配置留空时回落到环境变量，避免把密钥写进文件
-        env = "ANTHROPIC_API_KEY" if self.answer_provider == "anthropic" else "OPENAI_API_KEY"
-        return os.environ.get(env, "").strip()
+        env = environment_key_name(self.answer_provider, self.base_url)
+        return os.environ.get(env, "").strip() if env else ""
 
     @property
     def model(self) -> str:
@@ -455,7 +465,7 @@ class Config:
         if self.answer_enabled and not self.api_key:
             problems.append(
                 "answer.enabled = true 但未配置 api_key"
-                "（也可设置环境变量 ANTHROPIC_API_KEY / OPENAI_API_KEY），"
+                "，请为当前服务商单独填写密钥。"
                 "视频弹题仍可按选项重试，但独立章节测验不会自动乱猜。"
             )
         if self.answer_provider != "anthropic" and not self.base_url:

@@ -178,7 +178,8 @@ async def solve_practice(page, provider, should_stop, feedback=None, label="", c
         if feedback is not None and feedback.rejected(question, keys):
             logger.warn(f"{prefix}：AI 仍返回网站已判错的选项组合，已拦截，未重复提交，保留练习页。")
             return False
-        if (await read_question(row, index)).fingerprint != question.fingerprint:
+        current = await read_question(row, index)
+        if current.fingerprint != question.fingerprint or current.selected_keys != question.selected_keys:
             return False
         await dismiss_mooc_reminder(page)
         labels = row.locator("label.el-radio, label.el-checkbox")
@@ -404,7 +405,8 @@ async def pause_video(page) -> None:
     video = page.locator("video").first
     if not await video.count():
         return
-    await video.evaluate("v => { v.muted = true; v.volume = 0; }")
+    from .learning_resources import set_media_mute
+    await set_media_mute(video, True)
     if not await video.evaluate("v => v.paused"):
         saves = []
         def on_request(request):

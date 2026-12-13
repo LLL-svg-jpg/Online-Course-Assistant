@@ -197,15 +197,8 @@ async def tuning_worker(page: Page, adapter: PlatformAdapter, config: Config) ->
             if getattr(adapter, "ui_playback", False):
                 await adapter.tune_playback(page, speed, mute)
                 continue
-            await frame.evaluate(
-                """([speed, mute]) => {
-                    const v = document.querySelector('video');
-                    if (!v) return;
-                    if (Math.abs(v.playbackRate - speed) > 0.01) v.playbackRate = speed;
-                    if (mute && v.volume !== 0) { v.volume = 0; v.muted = true; }
-                }""",
-                [speed, mute],
-            )
+            from .learning_resources import tune_media
+            await tune_media(frame, speed, mute)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
