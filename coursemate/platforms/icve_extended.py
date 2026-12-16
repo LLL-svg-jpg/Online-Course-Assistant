@@ -10,6 +10,7 @@ from ..learning_resources import media_status,play_media,read_surface,tune_media
 from ..logger import Logger
 from .base import Lesson,register
 from .icve import IcveAdapter
+from .login import login_visible
 
 logger=Logger()
 
@@ -48,11 +49,11 @@ class IcveExtendedAdapter(IcveAdapter):
         return bool(mode_for(url))
 
     async def is_logged_in(self,page):
+        if mode_for(page.url) and await login_visible(page):return False
         if mode_for(page.url)=='ai':
             title=page.locator('.header-banner .kcinfo .kc-xx h4 > span[title]')
             return await title.count()==1 and bool((await title.inner_text()).strip())
         if mode_for(page.url):
-            if await page.locator('input[type=password]:visible').count():return False
             for frame in page.frames:
                 if work_kind(page.url) and await frame.locator('.question-item:visible .question-name .html-content-box:visible').count():return True
                 if await frame.locator('.header-banner .kcinfo,.s_point[itemtype],.np-section-level-3,.h_cells,.coursePreviewIndex,.classroom_activities,.guide,.teach,.content-item,.q_content,.subjectDet').count():return True
@@ -63,8 +64,7 @@ class IcveExtendedAdapter(IcveAdapter):
         if mode_for(self.task_url)=='fast-class':
             return await super().login(page,context,username,password)
         await page.goto(self.task_url,wait_until='domcontentloaded',timeout=45000)
-        logger.info('已打开此智慧职教学习端；若要求登录，请在浏览器完成。')
-        while not await self.is_logged_in(page):await asyncio.sleep(.5)
+        await self._login_current(page,username,password)
 
     async def open_course(self,page,url):
         self.mode=mode_for(url)

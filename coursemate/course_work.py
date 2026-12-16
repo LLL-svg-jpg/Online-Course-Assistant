@@ -12,8 +12,9 @@ from .answer.ai import match_option
 from .answer.base import AnswerResult, Option, Question, normalize, visual_identity
 from .learning_resources import ready_images
 from .logger import Logger
+from .exam_review import question_count_matches, review_answer
 from .zhihuishu_assessment import (SUBMISSION_WARNING, blank_values, is_submit_button,
-                                    question_image, question_scope, question_text, submission_allowed)
+                                    question_image, question_scope, question_text)
 
 logger = Logger()
 
@@ -92,6 +93,8 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
     if await expired.count() and await expired.first.is_visible():
         logger.warn('当前作业已截止，平台不允许作答，保留页面。')
         return False
+    from .exam import is_exam_url
+    exam = any(work_kind(u) in ('exam','exam-preview') or is_exam_url(u) for u in (page.url,frame.url))
     seen = set()
     questions = []
     for _ in range(300):
@@ -112,9 +115,14 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
             if q.selected_keys or any(saved):
                 if controls and not all(saved):
                     return False
-                logger.info('作业已有答案，保留原作答。')
+                if exam:
+                    review_answer(len(questions), q, existing=True)
+                else:
+                    logger.info('作业已有答案，保留原作答。')
                 continue
             if q.qtype == 'unknown' or not q.stem:
+                if exam:
+                    review_answer(len(questions), q)
                 return False
             scope=await question_scope(row)
             if q.image_identity or provider is not None:
@@ -132,10 +140,15 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
                 q.image_data_url = image
                 answer = await provider.solve(q)
             if should_stop() or not isinstance(answer,AnswerResult) or answer.empty:
+                if exam:
+                    review_answer(len(questions), q)
                 return False
-            if (await read_work_question(row,layout,index,capture=False)).fingerprint != q.fingerprint:
-                return False
-            if not await fill_work_question(row,layout,q,answer):
+            current = await read_work_question(row,layout,index,capture=False)
+            filled = (current.fingerprint == q.fingerprint
+                      and await fill_work_question(row,layout,q,answer,exam=exam))
+            if exam:
+                review_answer(len(questions), q, answer, filled=filled)
+            if not filled:
                 return False
         nxt = frame.locator(layout.next+':visible') if layout.next else frame.get_by_role('button',name='下一题',exact=True)
         if (not await nxt.count() or not await nxt.first.is_enabled() or await nxt.first.get_attribute('aria-disabled') == 'true'
@@ -154,13 +167,12 @@ async def _run_work(page, config, provider, cache, should_stop, *, auto_submit=N
             return False
     else:
         return False
-    if kind == 'exam-preview':
-        logger.info('学习通整卷预览已填写，保留页面供核对。')
-        return True
-    from .exam import is_exam_url
-    if kind == 'exam' or any(work_kind(u) in ('exam','exam-preview') or is_exam_url(u) for u in (page.url,frame.url)):
-        logger.info('正式考试已填写，请核对后手动交卷。')
-        return False
+    if exam or any(work_kind(u) in ('exam','exam-preview') or is_exam_url(u) for u in (page.url,frame.url)):
+        if not await work_complete(frame,layout,questions,len(rows),exam=True):
+            logger.warn('考试未确认整卷完成，请检查答题卡并手动交卷。')
+            return False
+        logger.info('考试页面已填写，保存状态请在网页核对，需手动交卷。')
+        return kind == 'exam-preview'
     submit = auto_submit if auto_submit is not None else config.auto_submit
     if not submit:
         logger.info('作业已填写，按设置保留供人工保存或提交。')
@@ -322,7 +334,7 @@ async def option_selected(node,row):
     return False
 
 
-async def fill_work_question(row,layout,q,answer):
+async def fill_work_question(row,layout,q,answer,*,exam=False):
     if q.qtype=='fill':
         controls=await text_controls(row)
         values=blank_values(answer.text,len(controls))
@@ -352,10 +364,12 @@ async def fill_work_question(row,layout,q,answer):
                 if actual[i]!=await target.get_attribute('data'):return False
             elif actual[i]!=values[i]:return False
         save=row.locator('[onclick*="saveQuestion"]:visible')
-        if await save.count()==1:await save.click(timeout=3000)
+        if await save.count()==1 and not await is_submit_button(save):
+            await save.click(timeout=3000)
         return True
     keys=match_option(answer,q)
-    if not keys or not set(keys)<={o.key for o in q.options} or q.qtype!='multiple' and len(keys)!=1:
+    if (not keys or not set(keys)<={o.key for o in q.options} or q.qtype!='multiple' and len(keys)!=1
+            or exam and q.qtype=='multiple' and len(keys)<2):
         return False
     nodes=await option_rows(row,layout)
     if any([await option_selected(n,row) for n in await nodes.all()]):
@@ -364,11 +378,12 @@ async def fill_work_question(row,layout,q,answer):
         if option.key in keys:
             label=node.locator('label')
             await (label if await label.count()==1 else node).click(timeout=3000)
-    return {o.key for n,o in zip(await nodes.all(),q.options) if await option_selected(n,row)}==set(keys)
+    current = await read_work_question(row,layout,capture=False)
+    return current.fingerprint == q.fingerprint and set(current.selected_keys) == set(keys)
 
 
-async def work_complete(frame,layout,questions,visible):
-    if not await submission_allowed(frame,len(questions)):
+async def work_complete(frame,layout,questions,visible,*,exam=False):
+    if not await question_count_matches(frame,len(questions),exam=exam):
         return False
     if await frame.locator(layout.row+':visible').filter(has_not=frame.locator(layout.title)).count():
         return False

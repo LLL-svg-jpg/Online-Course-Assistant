@@ -9,6 +9,7 @@ from playwright.async_api import BrowserContext, Page, TimeoutError as BrowserTi
 
 from ..logger import Logger
 from .base import Lesson, PlatformAdapter, register
+from .login import password_form
 
 logger = Logger()
 
@@ -70,36 +71,40 @@ class IcveAdapter(PlatformAdapter):
         task_url = getattr(self, "task_url", "")
         login_url = task_url if (urlparse(task_url).hostname or "").lower() == "sso.icve.com.cn" else self.login_url
         await page.goto(login_url, wait_until="domcontentloaded", timeout=30000)
-        logger.info("智慧职教登录页已打开。")
+        await self._login_current(page, username, password)
+
+    async def _login_current(self, page, username, password):
         if await self.is_logged_in(page):
             return
         if username and password:
             try:
-                tab = page.get_by_text("账号密码登录", exact=True)
-                await tab.first.click(timeout=10000)
-                logger.info("已切换到账号密码登录。")
-                await page.get_by_placeholder("请输入账号").fill(username, timeout=10000)
-                await page.get_by_placeholder("请输入密码").fill(password, timeout=10000)
-                agreement = page.get_by_role("checkbox").first
-                if await agreement.count() and not await agreement.is_checked(timeout=10000):
-                    control = page.locator(".agreement .el-checkbox__inner").first
-                    if await control.is_visible():
-                        await control.click(timeout=10000)
-                    elif await agreement.is_visible():
-                        await agreement.check(timeout=10000)
-                    if not await agreement.is_checked(timeout=10000):
-                        raise RuntimeError("登录协议未勾选")
-                logger.info("账号密码已填写，协议已勾选，正在点击登录。")
-                if ((urlparse(page.url).hostname or "") == "sso.icve.com.cn"
-                        and await page.evaluate("typeof window.initAliyunCaptcha === 'function'")):
-                    await page.wait_for_function("""() => {
-                        const image = document.querySelector('#aliyunCaptcha-img');
-                        return image && image.complete && image.naturalWidth > 0;
-                    }""", timeout=10000)
-                await page.locator(".demo-ruleForm .login").click(timeout=10000)
-                logger.info("已提交智慧职教账号密码；如出现滑块验证，请在浏览器手动完成。")
-            except Exception as exc:
-                logger.warn(f"智慧职教自动登录未完成，请在浏览器继续操作：{Logger.summarize(exc)}")
+                hosts = {"sso.icve.com.cn", "zjy2.icve.com.cn", "mooc.icve.com.cn", "course.icve.com.cn",
+                         "ai.icve.com.cn", "zyk.icve.com.cn", "www.icve.com.cn", "icve.com.cn"}
+                form = await password_form(page, hosts, ".demo-ruleForm .login, #loginBtn, button.login",
+                                           self.is_logged_in, re.compile(r"^(?:统一身份认证登录|统一登录|智慧职教登录)$"))
+                if form:
+                    scope, user, secret, submit = form
+                    await user.fill(username, timeout=5000)
+                    await secret.fill(password, timeout=5000)
+                    agreement = scope.locator('.agreement input[type=checkbox], .demo-ruleForm input[type=checkbox]').first
+                    if await agreement.count() and not await agreement.is_checked(timeout=3000):
+                        control = scope.locator(".agreement .el-checkbox__inner").first
+                        if await control.is_visible():
+                            await control.click(timeout=3000)
+                        elif await agreement.is_visible():
+                            await agreement.check(timeout=3000)
+                        if not await agreement.is_checked(timeout=3000):
+                            raise RuntimeError("登录协议未勾选")
+                    if (urlparse(scope.url).hostname == "sso.icve.com.cn"
+                            and await scope.evaluate("typeof window.initAliyunCaptcha === 'function'")):
+                        await scope.wait_for_function("""() => {
+                            const image = document.querySelector('#aliyunCaptcha-img');
+                            return image && image.complete && image.naturalWidth > 0;
+                        }""", timeout=10000)
+                    await submit.click(timeout=5000)
+                    logger.info("已提交智慧职教账号密码，请按平台提示完成验证。")
+            except Exception:
+                logger.warn("智慧职教自动登录未完成，请在浏览器继续操作。")
         else:
             logger.warn("请在浏览器中登录智慧职教并完成滑块验证。")
         captcha_notified = False

@@ -15,6 +15,7 @@ from .answer.ai import match_option
 from .answer.base import AnswerResult, Option, Question, visual_identity
 from .learning_resources import ready_images
 from .logger import Logger
+from .exam_review import question_count_matches, review_answer
 from .zhihuishu_knowledge import KnowledgeFeedback
 
 logger = Logger()
@@ -216,7 +217,8 @@ async def fill_question(row, layout, question, result):
             return False
         for node, value in zip(await inputs.all(), values):
             await node.fill(value, timeout=3000)
-        return await input_values(inputs) == values
+        return (await input_values(inputs) == values
+                and (await read_question(row, layout, capture=False)).fingerprint == question.fingerprint)
     keys = match_option(result, question)
     if (not keys or not set(keys) <= {o.key for o in question.options}
             or question.qtype != 'multiple' and len(keys) != 1):
@@ -225,15 +227,21 @@ async def fill_question(row, layout, question, result):
         if (opt.key in keys) != await selected(node) and (question.qtype == 'multiple' or opt.key in keys):
             icon = node.locator('i.iconfont')
             await (icon if await icon.count() == 1 else node).click(timeout=3000)
-    return set((await read_question(row, layout, capture=False)).selected_keys) == set(keys)
+    current = await read_question(row, layout, capture=False)
+    return current.fingerprint == question.fingerprint and set(current.selected_keys) == set(keys)
 
 
-async def solve_row(row, layout, provider, cache, feedback, should_stop):
+async def solve_row(row, layout, provider, cache, feedback, should_stop, number=0):
     q = await read_question(row, layout, capture=False)
     if should_stop() or not q.stem or q.qtype == 'unknown':
+        if number:
+            review_answer(number, q)
         return False
     if q.selected_keys or q.qtype == 'fill' and any(await input_values(row.locator(layout.inputs))):
-        logger.info('新版测评已有作答，保留原答案。')
+        if number:
+            review_answer(number, q, existing=True)
+        else:
+            logger.info('新版测评已有作答，保留原答案。')
         return bool(q.selected_keys or all(await input_values(row.locator(layout.inputs))))
     q.feedback = feedback.hint(q)
     keys, text = feedback.correct(q), feedback.correct_text(q)
@@ -250,15 +258,22 @@ async def solve_row(row, layout, provider, cache, feedback, should_stop):
             q.visual_id = await visual_identity(row)
         answer = await provider.solve(q)
     if should_stop() or not isinstance(answer, AnswerResult) or answer.empty:
+        if number:
+            review_answer(number, q)
         return False
     keys = match_option(answer, q) if q.is_choice else []
-    if q.is_choice and not keys:
+    if q.is_choice and (not keys or number and q.qtype == 'multiple' and len(keys) < 2):
+        if number:
+            review_answer(number, q, answer)
         return False
     text = answer.text if q.qtype == 'fill' else ''
     if feedback.rejected(q, keys, text) or (text and feedback.rejected(q, keys, plain_fraction(text))):
         logger.warn('新版测评答案与网站已判错记录相同，停止重复提交。')
         return False
-    return await fill_question(row, layout, q, answer)
+    filled = await fill_question(row, layout, q, answer)
+    if number:
+        review_answer(number, q, answer, filled=filled)
+    return filled
 
 
 async def is_submit_button(button):
@@ -266,22 +281,14 @@ async def is_submit_button(button):
 
 
 async def submission_allowed(page, answered):
-    text = await page.locator('body').inner_text()
-    if re.search(r'期末考试|期中考试|正式考试', text):
-        logger.info('正式考试请核对后手动交卷。')
-        return False
-    totals = re.findall(r'(?:共|总计|合计)\s*(\d+)\s*(?:道|小)?题', text)
-    if not answered or any(int(n) != answered for n in totals):
-        logger.warn('已答题数与页面总数不符，保留页面，不自动提交。')
-        return False
-    return True
+    return await question_count_matches(page, answered)
 
 
-async def assessment_complete(page, layout, answered, visible):
+async def assessment_complete(page, layout, answered, visible, *, exam=False):
     rows = page.locator(layout.row + ':visible')
     if layout.row == '.exam-item .question-item' and await page.locator('.exam-item:visible:not(:has(.question-item:visible))').count():
         return False
-    if not visible or await rows.count() != visible or not await submission_allowed(page, answered):
+    if not visible or await rows.count() != visible or not await question_count_matches(page, answered, exam=exam):
         return False
     for row in await rows.all():
         q = await read_question(row, layout, capture=False)
@@ -301,6 +308,7 @@ async def solve_questions(page, provider, cache, feedback, should_stop, *, check
     layout = await find_layout(page)
     if layout is None or await page.locator('[mode="REVIEW_MODE"]').count():
         return False
+    exam = assessment_kind(page.url) in ('exam', 'campus-exam')
     cards = page.locator(layout.cards) if layout.cards else None
     total = await cards.count() if cards is not None else 0
     if total:
@@ -328,11 +336,11 @@ async def solve_questions(page, provider, cache, feedback, should_stop, *, check
             else:
                 return False
             row = rows.nth(index) if await rows.count() == total else rows.first
-            if not await solve_row(row, layout, provider, cache, feedback, should_stop):
+            if not await solve_row(row, layout, provider, cache, feedback, should_stop, index + 1 if exam else 0):
                 return False
-        if check_submit:
+        if check_submit or exam:
             return (await cards.count() == total
-                    and await assessment_complete(page, layout, total, await rows.count()))
+                    and await assessment_complete(page, layout, total, await rows.count(), exam=exam))
         return True
     seen = set()
     answered = 0
@@ -345,16 +353,16 @@ async def solve_questions(page, provider, cache, feedback, should_stop, *, check
         if identity in seen or not identity:
             return False
         seen.add(identity)
-        for row in await rows.all():
+        for number, row in enumerate(await rows.all(), answered + 1):
             if training and await row.locator('.stu-score-show:visible').count():
                 continue
-            if not await solve_row(row, layout, provider, cache, feedback, should_stop):
+            if not await solve_row(row, layout, provider, cache, feedback, should_stop, number if exam else 0):
                 return False
         answered += len(identity)
         nxt = page.locator(layout.next + ':visible') if layout.next else page.get_by_role('button', name='下一题', exact=True)
         if (not await nxt.count() or not await nxt.first.is_enabled()
                 or await is_submit_button(nxt.first)):
-            return not check_submit or await assessment_complete(page, layout, answered, len(identity))
+            return not (check_submit or exam) or await assessment_complete(page, layout, answered, len(identity), exam=exam)
         await nxt.first.click(timeout=3000)
         for _ in range(40):
             if should_stop():
@@ -523,6 +531,9 @@ async def run_assessment(page, config, provider, cache, should_stop, practice=Fa
         auto = not manual and kind != 'exam' and (config.auto_submit or practice and config.retry_until_correct)
         if not await solve_questions(page, provider, cache, feedback, should_stop, check_submit=auto):
             return False
+        if kind in ('exam', 'campus-exam'):
+            logger.info('正式考试页面已填写，保存状态请在网页核对，需手动交卷。')
+            return manual
         if manual:
             logger.info('已处理当前页面可识别的题目，保留页面供核对。')
             return True

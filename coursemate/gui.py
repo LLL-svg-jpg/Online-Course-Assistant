@@ -909,30 +909,38 @@ class CourseMateGUI:
                   style="Hint.TLabel").grid(row=9, column=0, columnspan=4, sticky="w")
 
         ttk.Separator(tab, orient="horizontal").grid(
-            row=10, column=0, columnspan=4, sticky="ew", pady=10)
+            row=10, column=0, columnspan=4, sticky="ew", pady=6)
+
+        self.review_low_confidence_var = tk.BooleanVar(value=False)
+        self.review_low_confidence_check = ttk.Checkbutton(
+            tab, text="低置信度自动复核",
+            variable=self.review_low_confidence_var)
+        self.review_low_confidence_check.grid(row=11, column=0, columnspan=4, sticky="w")
+        ttk.Label(tab, text="置信度低于 70% 时独立复核，答案不一致再综合判断",
+                  style="Hint.TLabel").grid(row=12, column=0, columnspan=4, sticky="w")
 
         self.retry_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(tab, text="视频弹题答错后自动换答案重试",
                         variable=self.retry_var,
                         command=self._toggle_retry_mode).grid(
-            row=11, column=0, columnspan=4, sticky="w")
-        ttk.Label(tab, text="只用于视频播放中弹出的题；独立章节测验只采用题库/AI答案一次，绝不枚举试错",
-                  style="Hint.TLabel").grid(row=12, column=0, columnspan=4, sticky="w")
+            row=13, column=0, columnspan=4, sticky="w")
+        ttk.Label(tab, text="视频弹题可按平台反馈重试，章节测验只填写最终答案",
+                  style="Hint.TLabel").grid(row=14, column=0, columnspan=4, sticky="w")
         ttk.Label(tab, text="章节测验使用防复制字体时会把渲染截图发给支持图片的模型",
-                  style="Hint.TLabel").grid(row=13, column=0, columnspan=4, sticky="w")
+                  style="Hint.TLabel").grid(row=15, column=0, columnspan=4, sticky="w")
 
         self.auto_submit_var = tk.BooleanVar(value=False)
         self.auto_submit_check = ttk.Checkbutton(
             tab, text="章节测验由 AI 全部填完后自动提交（不自动试错）",
             variable=self.auto_submit_var)
-        self.auto_submit_check.grid(row=14, column=0, columnspan=4, sticky="w", padx=(20, 0))
+        self.auto_submit_check.grid(row=16, column=0, columnspan=4, sticky="w", padx=(20, 0))
 
         ttk.Label(tab, text="正式考试仅辅助填写，请核对后手动交卷。", style="Hint.TLabel").grid(
-            row=15, column=0, columnspan=4, sticky="w", padx=(20, 0))
+            row=17, column=0, columnspan=4, sticky="w", padx=(20, 0))
 
         ttk.Label(tab, text="题库缓存、日志、开机自启等选项在「设置」页",
-                  style="Hint.TLabel").grid(row=16, column=0, columnspan=4,
-                                            sticky="w", pady=(12, 0))
+                  style="Hint.TLabel").grid(row=18, column=0, columnspan=4,
+                                            sticky="w", pady=(4, 0))
 
         tab.columnconfigure(1, weight=1)
         return tab
@@ -1599,6 +1607,7 @@ class CourseMateGUI:
         """视频弹题试错与章节测验提交互不影响。"""
         state = "normal" if self.answer_enabled_var.get() else "disabled"
         self.auto_submit_check.configure(state=state)
+        self.review_low_confidence_check.configure(state=state)
 
     # ---------------- 界面与网络设置 ----------------
 
@@ -2262,7 +2271,7 @@ class CourseMateGUI:
         "speed": 1.5, "mute": True, "limit_max_minutes": 0,
         "allow_high_speed": False, "captcha_popup": True,
         "answer_enabled": True, "retry_until_correct": True, "auto_submit": False,
-        "login_timeout_seconds": 120, "answer_timeout": 45,
+        "login_timeout_seconds": 120, "answer_timeout": 45, "review_low_confidence": False,
     }
 
     def _restore_defaults(self, confirm: bool = True) -> None:
@@ -2318,6 +2327,7 @@ class CourseMateGUI:
 
         self.answer_enabled_var.set(d["answer_enabled"])
         self.retry_var.set(d["retry_until_correct"])
+        self.review_low_confidence_var.set(d["review_low_confidence"])
         self.auto_submit_var.set(d["auto_submit"])
         self._toggle_answer_fields()
 
@@ -2581,6 +2591,7 @@ class CourseMateGUI:
             "zhihuishu_daily_action": "wait" if self.zhihuishu_daily_action_var.get().startswith("1.") else "end",
             "answer_enabled": self.answer_enabled_var.get(),
             "retry_until_correct": self.retry_var.get(),
+            "review_low_confidence": self.review_low_confidence_var.get(),
             "auto_submit": self.auto_submit_var.get(),
             "provider": self.vendor_key(),
             "api_key": self.api_key_var.get().strip(),
@@ -2657,6 +2668,7 @@ class CourseMateGUI:
                                             else "2. 当天结束，下次手动开始")
         self.answer_enabled_var.set(cfg.answer_enabled)
         self.retry_var.set(cfg.retry_until_correct)
+        self.review_low_confidence_var.set(cfg.review_low_confidence)
         self.auto_submit_var.set(cfg.auto_submit)
         prov = providers.get(cfg.answer_provider)
         self.provider_var.set(prov.label)

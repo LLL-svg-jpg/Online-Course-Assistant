@@ -22,6 +22,7 @@ from playwright.async_api import BrowserContext, Error, Frame, Page, TimeoutErro
 from ..answer.base import AnswerResult, Option, Question, visual_identity
 from ..logger import Logger
 from .base import Lesson, PlatformAdapter, register
+from .login import login_visible, password_form
 
 logger = Logger()
 
@@ -264,19 +265,18 @@ class ChaoxingAdapter(PlatformAdapter):
         logger.info("已点击并进入学习通个人空间。")
 
     async def is_logged_in(self, page: Page) -> bool:
-        url = (page.url or "").lower()
-        # 新开的 about:blank 过去会被误判成已登录，导致账号密码填写根本不执行。
-        if not url.startswith(("http://", "https://")):
+        url = urlparse(page.url)
+        host = url.hostname or ""
+        if not (host == "chaoxing.com" or host.endswith(".chaoxing.com") or host.endswith(".edu.cn")):
             return False
-        if "login" in url or "passport" in url:
+        if host.startswith("passport") or "login" in url.path.lower():
             return False
         try:
-            username = page.locator("#uunnmm").first
-            if await username.count() and await username.is_visible():
+            if await login_visible(page) or await page.locator("#uunnmm:visible, #phone:visible").count():
                 return False
             return "用户登录" not in (await page.title())
-        except Exception:
-            return True
+        except Error:
+            return False
 
     async def login(self, page: Page, context: BrowserContext, username: str, password: str) -> None:
         task_host = urlparse(getattr(self, "task_url", "")).hostname or ""
@@ -291,17 +291,13 @@ class ChaoxingAdapter(PlatformAdapter):
         if username and password:
             logger.info("正在自动填写账号密码...")
             try:
-                username_sel = "#uunnmm" if task_host == "v8.chaoxing.com" else "#phone"
-                await page.wait_for_selector(username_sel, state="attached", timeout=10000)
-                await page.locator(username_sel).fill(username)
-                await page.locator("#pwd").fill(password)
-                await page.wait_for_timeout(400)
-                login_button = page.locator("#login" if task_host == "v8.chaoxing.com" else "#loginBtn").first
-                if not await login_button.count() or not await login_button.is_visible():
-                    # 用户可能在填充刚结束时已自行提交；页面既然离开了登录表单，
-                    # 就绝不能再对新页面里碰巧同名的元素自动点击。
-                    logger.info("登录页已变化，等待登录结果。")
-                else:
+                form = await password_form(page, {"passport2.chaoxing.com", "passport.chaoxing.com",
+                                                  "v8.chaoxing.com", "passport2-api.chaoxing.com"},
+                                           "#loginBtn, #login", self.is_logged_in)
+                if form:
+                    scope, user, secret, login_button = form
+                    await user.fill(username, timeout=5000)
+                    await secret.fill(password, timeout=5000)
                     # 不同学校的登录页有 input 复选框或自绘协议框两种版本。
                     # 只处理登录页中带 agree/agreement 语义的明确协议框。
                     for sel in (
@@ -310,15 +306,15 @@ class ChaoxingAdapter(PlatformAdapter):
                         'input[type="checkbox"][id*="agree"]',
                         '.agreement input[type="checkbox"]',
                     ):
-                        box = page.locator(sel).first
+                        box = scope.locator(sel).first
                         if (await box.count() and await box.is_visible()
                                 and not await box.is_checked()):
                             await box.check()
                             break
-                    await login_button.click()
+                    await login_button.click(timeout=5000)
                     logger.info("已提交学习通账号密码；验证未自动通过时，请在等待时限内手动处理。")
-            except Exception as exc:
-                logger.warn(f"自动填写失败，请手动登录：{Logger.summarize(exc)}")
+            except Error:
+                logger.warn("学习通自动登录未完成，请在网页确认。")
         else:
             logger.warn("未配置账号密码，请在浏览器中手动登录...", shift=True)
 

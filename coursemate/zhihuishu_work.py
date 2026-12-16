@@ -10,12 +10,13 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from playwright.async_api import Page
+from playwright.async_api import Error as PlaywrightError, Page
 
 from .answer.ai import match_option
 from .answer.base import AnswerProvider, AnswerResult, Option, Question, visual_identity
 from .answer.cache import AnswerCache
 from .logger import Logger
+from .exam_review import question_count_matches, review_answer
 
 logger = Logger()
 ROW_SEL = ".examPaper_subject:visible"
@@ -249,10 +250,10 @@ async def _option_selected(label) -> bool:
         bool(await label.locator(".node_detail.onChecked").count())
 
 
-async def extract_questions(page: Page, capture_image: bool = True) -> list[Question]:
+async def extract_questions(page: Page, capture_image: bool = True, *, only_index=None) -> list[Question]:
     questions: list[Question] = []
     rows = page.locator(ROW_SEL)
-    for index in range(await rows.count()):
+    for index in (range(await rows.count()) if only_index is None else (only_index,)):
         row = rows.nth(index)
         title = row.locator(".subject_describe > div, .smallStem_describe > div:nth-child(2)").first
         if not await title.count():
@@ -300,19 +301,17 @@ async def fill_answer(page: Page, question: Question, keys: list[str]) -> bool:
         return False
     row = page.locator(ROW_SEL).nth(question.index)
     labels = row.locator(OPTION_SEL)
-    # 页面既有答案不能覆盖，也不能靠最后的高亮假装写入成功。
-    for index in range(await labels.count()):
-        if await _option_selected(labels.nth(index)):
-            return False
+    current = await extract_questions(page, False, only_index=question.index)
+    if not current or current[0].fingerprint != question.fingerprint or current[0].selected_keys:
+        logger.warn("题目或选项已变化，或页面已有答案，不覆盖。")
+        return False
     for index, option in enumerate(question.options):
         if option.key in wanted:
             await labels.nth(index).click(timeout=3000)
     await asyncio.sleep(0.3)
-    selected: set[str] = set()
-    for index, option in enumerate(question.options):
-        if await _option_selected(labels.nth(index)):
-            selected.add(option.key)
-    return selected == wanted
+    current = await extract_questions(page, False, only_index=question.index)
+    return bool(current and current[0].fingerprint == question.fingerprint
+                and set(current[0].selected_keys) == wanted)
 
 
 async def _save_answer_cards(page: Page, count: int) -> bool:
@@ -331,9 +330,33 @@ async def _save_answer_cards(page: Page, count: int) -> bool:
     return True
 
 
-async def _save_work(page: Page, button, should_stop) -> bool:
+async def _save_exam(page, button, number):
+    # 只认本次点击后发起的保存请求，避免把上一题迟到的回执算到当前题。
+    try:
+        async with page.expect_request(
+            lambda req: req.method == "POST" and req.url.split("?", 1)[0] == HOMEWORK_SAVE_API,
+            timeout=3000,
+        ) as saving:
+            await button.click(timeout=2500)
+        request = await saving.value
+        response = await asyncio.wait_for(request.response(), 8)
+        if response and response.ok:
+            data = await asyncio.wait_for(response.json(), 5)
+            if (isinstance(data, dict) and str(data.get("status")) == "200"
+                    and isinstance(data.get("rt"), dict) and str(data["rt"].get("statu")) == "1"):
+                logger.info(f"智慧树考试第 {number} 题收到服务器保存成功回执。")
+                return True
+        logger.warn(f"智慧树考试第 {number} 题保存请求未成功，请人工检查。")
+    except (PlaywrightError, asyncio.TimeoutError, ValueError):
+        logger.warn(f"智慧树考试第 {number} 题未确认保存回执，请在网页核对。")
+    return False
+
+
+async def _save_work(page: Page, button, should_stop, number=1) -> bool:
     if should_stop():
         return False
+    if "doexamination" in urlsplit(page.url).fragment.lower():
+        return await _save_exam(page, button, number)
     if not is_homework_url(page.url):
         await button.click(timeout=3000)
         logger.info("已点击页面的保存按钮；服务器是否落盘仍需在网页核对。")
@@ -499,11 +522,15 @@ async def _study_work_round(page: Page, provider: AnswerProvider | None, cache: 
     total = answered = 0
     paged = False
     final_saved = False
+    saves_confirmed = True
     for _ in range(300):
         if should_stop():
             return False
         questions = await extract_questions(page, capture_image=bool(provider))
         signature = tuple(question.fingerprint for question in questions)
+        if is_exam and len(questions) != await page.locator(ROW_SEL).count():
+            logger.warn("考试有题目未能识别，保留页面供人工检查。")
+            return False
         if not signature or signature in seen:
             logger.warn("测试/考试没有出现新题，停止翻页并保留页面供人工检查。")
             break
@@ -514,7 +541,10 @@ async def _study_work_round(page: Page, provider: AnswerProvider | None, cache: 
             total += 1
             if question.selected_keys:
                 answered += 1
-                logger.info(f"{label}第 {total} 题已有答案，保留不覆盖。")
+                if is_exam:
+                    review_answer(total, question, existing=True)
+                else:
+                    logger.info(f"{label}第 {total} 题已有答案，保留不覆盖。")
                 continue
             if not question.is_choice:
                 logger.warn(f"{label}第 {total} 题题型未识别，留给人工。")
@@ -539,14 +569,28 @@ async def _study_work_round(page: Page, provider: AnswerProvider | None, cache: 
                 continue
             keys = match_option(result, question)
             if question.qtype == "multiple" and len(keys) < 2:
+                if is_exam:
+                    review_answer(total, question, result)
                 logger.warn(f"{label}第 {total} 题为多选，答案不足两项，留空。")
                 continue
-            if keys and await fill_answer(page, question, keys):
+            filled = bool(keys and await fill_answer(page, question, keys))
+            if is_exam:
+                review_answer(total, question, result, filled=filled)
+            if filled:
                 answered += 1
-                logger.info(f"{label}第 {total} 题已选中：{'+'.join(keys)}")
-            else:
+                if not is_exam:
+                    logger.info(f"{label}第 {total} 题已选中：{'+'.join(keys)}")
+            elif not is_exam:
                 logger.warn(f"{label}第 {total} 题未能确认页面选中状态，请人工核对。")
         if should_stop():
+            return False
+        current = await extract_questions(page, False)
+        if (tuple(q.fingerprint for q in current) != signature
+                or is_exam and len(current) != await page.locator(ROW_SEL).count()):
+            logger.warn("题目已变化，停止保存和翻页，请人工核对。")
+            return False
+        if is_exam and answered == total and any(not q.selected_keys for q in current):
+            logger.warn("当前考试页有答案未保持选中，请人工核对。")
             return False
         next_button = page.locator(".switch-btn-box").get_by_role("button", name="下一题", exact=True).first
         if (len(questions) != 1 or not await next_button.count()
@@ -557,14 +601,18 @@ async def _study_work_round(page: Page, provider: AnswerProvider | None, cache: 
             if should_stop():
                 return False
             if await save_button.count() and await save_button.is_visible() and await save_button.is_enabled():
-                final_saved = await _save_work(page, save_button, should_stop)
-            elif len(questions) == 1:
+                final_saved = await _save_work(page, save_button, should_stop, total)
+            elif is_exam or len(questions) == 1:
                 logger.warn("最后一题没有明确保存按钮；页面选中不等于服务器已保存，请人工核对。")
             break
         paged = True
         if should_stop():
             return False
-        await next_button.click(timeout=3000)  # 共享课逐题页靠“下一题”保存本题
+        if is_exam:
+            if not await _save_exam(page, next_button, total):
+                saves_confirmed = False
+        else:
+            await next_button.click(timeout=3000)  # 共享课逐题页靠“下一题”保存本题
         for _ in range(20):
             if should_stop():
                 return False
@@ -578,7 +626,12 @@ async def _study_work_round(page: Page, provider: AnswerProvider | None, cache: 
     logger.info(f"智慧树{label}本轮查看 {total} 题，确认选中 {answered} 题。", shift=True)
     if should_stop():
         return False
-    if auto_submit and not is_exam:
+    if is_exam:
+        cards = await page.locator(".answerCard_list ul li").count()
+        counted = await question_count_matches(page, answered, exam=True, cards=cards)
+        logger.info("正式考试请核对答题卡和保存状态后手动交卷。")
+        return counted and answered == total and saves_confirmed and final_saved
+    if auto_submit:
         from .zhihuishu_assessment import submission_allowed
         if not await submission_allowed(page, total) or await page.locator(ROW_SEL).count() != len(questions):
             return False

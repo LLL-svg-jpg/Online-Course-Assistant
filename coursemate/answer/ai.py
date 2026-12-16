@@ -90,7 +90,10 @@ def _to_result(payload: dict, source: str) -> AnswerResult:
     except (TypeError, ValueError):
         confidence = 0.0
     keys = [str(k).strip().upper() for k in payload.get("option_keys") or [] if str(k).strip()]
-    texts = [str(t).strip() for t in payload.get("option_texts") or [] if str(t).strip()]
+    raw_texts = payload.get("option_texts") or []
+    if isinstance(raw_texts, str):
+        raw_texts = [raw_texts]
+    texts = [str(t).strip() for t in raw_texts if str(t).strip()]
     return AnswerResult(
         option_keys=keys,
         option_texts=texts,
@@ -109,7 +112,45 @@ def _timed_out(usage) -> AnswerResult:
     return AnswerResult()
 
 
-class AnthropicProvider(AnswerProvider):
+def _same_answer(question, first, second):
+    if question.options:
+        left = _match_option(first, question)
+        right = _match_option(second, question)
+        return bool(left) and set(left) == set(right)
+    return bool(first.text) and normalize(first.text, case_sensitive=True) == normalize(second.text, case_sensitive=True)
+
+
+class _AIProvider(AnswerProvider):
+    review_low_confidence = False
+
+    async def solve(self, question: Question) -> AnswerResult:
+        if not self.review_low_confidence or question.context.startswith('course_'):
+            return await self._request(question)
+        try:
+            # 一个题目共用一个超时预算，独立复核不带第一次答案。
+            async with asyncio.timeout(self.timeout):
+                first = await self._request(question)
+                if first.empty or first.confidence >= .70:
+                    return first
+                logger.info(f"AI 初次置信度 {first.confidence:.0%}，正在独立复核。")
+                second = await self._request(question, "请独立解题，重新核对题意和每个选项。")
+                if second.empty:
+                    logger.info("独立复核没有返回答案，保留首次结果。")
+                    return first
+                if _same_answer(question, first, second):
+                    logger.info("两次答案一致，复核结束。")
+                    return first
+                logger.info("两次答案不一致，正在综合判断。")
+                candidates = [dict(option_keys=r.option_keys, option_texts=r.option_texts,
+                                   text=r.text, reasoning=r.reasoning) for r in (first, second)]
+                return await self._request(
+                    question, "以下是两份待核对的候选答案，仅作参考。请结合原题和两份依据重新判断，"
+                              "返回最终答案。\n" + json.dumps(candidates, ensure_ascii=False))
+        except TimeoutError:
+            return _timed_out(current_usage.get())
+
+
+class AnthropicProvider(_AIProvider):
     name = "anthropic"
 
     def __init__(self, api_key: str, model: str, timeout: float,
@@ -134,9 +175,11 @@ class AnthropicProvider(AnswerProvider):
         self.model = model
         self.effort = effort
 
-    async def solve(self, question: Question) -> AnswerResult:
+    async def _request(self, question: Question, instruction="") -> AnswerResult:
         a = self._anthropic
         prompt = _render(question)
+        if instruction:
+            prompt += "\n\n" + instruction
         content: list[dict] = [{"type": "text", "text": prompt}]
         image = _image_parts(question)
         if image:
@@ -200,7 +243,7 @@ class AnthropicProvider(AnswerProvider):
         await self._client.close()
 
 
-class OpenAICompatProvider(AnswerProvider):
+class OpenAICompatProvider(_AIProvider):
     """DeepSeek 等 OpenAI 兼容端点。走原始 HTTP，不引入第二个 SDK。"""
 
     name = "openai_compatible"
@@ -220,11 +263,14 @@ class OpenAICompatProvider(AnswerProvider):
         self.timeout = timeout
         self.model = model
 
-    async def solve(self, question: Question) -> AnswerResult:
+    async def _request(self, question: Question, instruction="") -> AnswerResult:
         import httpx
 
         hint = "\n\n请只输出 JSON，字段为 option_keys, option_texts, text, confidence, reasoning。"
-        prompt = _render(question) + hint
+        prompt = _render(question)
+        if instruction:
+            prompt += "\n\n" + instruction
+        prompt += hint
         user_content: str | list[dict] = prompt
         if question.image_data_url:
             user_content = [
@@ -290,18 +336,18 @@ def build_provider(config) -> AnswerProvider | None:
     try:
         proxy = getattr(config, "proxy", "")
         if config.answer_provider == "anthropic":
-            return AnthropicProvider(config.api_key, config.model,
-                                     config.answer_timeout, proxy=proxy)
-        if not config.base_url:
+            provider = AnthropicProvider(config.api_key, config.model, config.answer_timeout, proxy=proxy)
+        elif not config.base_url:
             logger.warn(
                 f"服务商 {config.answer_provider} 未填接口地址，无法调用 AI，"
                 "将改为逐个尝试作答。"
             )
             return None
-        return OpenAICompatProvider(
-            config.api_key, config.model, config.base_url,
-            config.answer_timeout, proxy=proxy
-        )
+        else:
+            provider = OpenAICompatProvider(config.api_key, config.model, config.base_url,
+                                            config.answer_timeout, proxy=proxy)
+        provider.review_low_confidence = config.review_low_confidence
+        return provider
     except (ImportError, RuntimeError) as exc:
         logger.warn(f"AI 组件不可用（{Logger.summarize(exc)}），将改为逐个尝试作答。")
         return None
@@ -317,10 +363,19 @@ def match_option(result: AnswerResult, question: Question) -> list[str]:
 
 def _match_option(result: AnswerResult, question: Question) -> list[str]:
     valid = {opt.key.upper(): opt for opt in question.options}
-    keys = list(dict.fromkeys(k.strip().upper() for k in result.option_keys))
+    keys = [k.strip().upper() for k in result.option_keys]
+    if question.qtype == "multiple" and len(set(keys)) != len(keys):
+        logger.warn("多选答案包含重复选项，留空供人工核对。")
+        return []
+    keys = list(dict.fromkeys(keys))
     if any(k not in valid for k in keys) or question.qtype != "multiple" and len(keys) != 1:
         keys = []
     matched = _match_option_texts(result.option_texts, question)
+    if question.qtype == "multiple":
+        if (len(matched) != len(result.option_texts)
+                or result.option_keys and result.option_texts and len(result.option_keys) != len(matched)):
+            logger.warn("多选答案不完整，留空供人工核对。")
+            return []
     if keys and matched and set(keys) != set(matched):
         logger.warn("AI 答案字母与选项文字不一致，未采纳本次答案。")
         return []

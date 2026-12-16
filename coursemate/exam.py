@@ -12,6 +12,7 @@ from .answer.ai import match_option
 from .answer.base import AnswerProvider, AnswerResult, Option, Question, visual_identity
 from .answer.cache import AnswerCache
 from .logger import Logger
+from .exam_review import question_count_matches, review_answer
 from .zhihuishu_assessment import is_submit_button
 from .course_work import LAYOUTS,control_values,fill_work_question,read_work_question,text_controls
 
@@ -53,10 +54,10 @@ async def _selected(option, native_input=None) -> bool:
     }"""))
 
 
-async def extract_exam_questions(page: Page, capture_image: bool = True) -> list[Question]:
+async def extract_exam_questions(page: Page, capture_image: bool = True, *, only_index=None) -> list[Question]:
     questions: list[Question] = []
     rows = page.locator(QUESTION_SEL)
-    for index in range(await rows.count()):
+    for index in (range(await rows.count()) if only_index is None else (only_index,)):
         row = rows.nth(index)
         title = row.locator(
             ".splitS-left .mark_name, .mark_name, :scope > h3, :scope > p, "
@@ -106,13 +107,15 @@ async def extract_exam_questions(page: Page, capture_image: bool = True) -> list
 
 
 async def fill_exam_answer(page: Page, question: Question, keys: list[str], number: int = 0) -> bool:
+    current = await extract_exam_questions(page, False, only_index=question.index)
+    if not current or current[0].fingerprint != question.fingerprint or current[0].selected_keys:
+        logger.warn(f"考试本轮第 {number or question.index + 1} 题已变化或已有作答，不覆盖。")
+        return False
     row = page.locator(QUESTION_SEL).nth(question.index)
     options = row.locator(OPTION_SEL)
     option_count = await options.count()
     inputs = [await _option_input(row, options.nth(i), i, option_count)
               for i in range(option_count)]
-    if any([await _selected(options.nth(i), inputs[i]) for i in range(option_count)]):
-        return False  # 用户或平台已保存的答案不得覆盖
     wanted = {key.upper() for key in keys}
     if not wanted or not wanted <= {opt.key for opt in question.options}:
         return False
@@ -125,11 +128,8 @@ async def fill_exam_answer(page: Page, question: Question, keys: list[str], numb
             if native is not None and not await native.is_checked():
                 await native.evaluate("el => el.click()")
     await asyncio.sleep(0.3)  # 等待页面自己的选择/保存事件处理完成
-    selected = {
-        opt.key for index, opt in enumerate(question.options)
-        if await _selected(options.nth(index), inputs[index])
-    }
-    if selected != wanted:
+    current = await extract_exam_questions(page, False, only_index=question.index)
+    if not current or current[0].fingerprint != question.fingerprint or set(current[0].selected_keys) != wanted:
         logger.warn(f"考试本轮第 {number or question.index + 1} 题选中状态无法确认，保留页面供人工检查。")
         return False
     save = row.locator('[onclick*="saveQuestion"]').first
@@ -155,39 +155,31 @@ async def _answer_visible(page: Page, questions: list[Question], provider: Answe
     answered = 0
     for question in questions:
         number = number_base + question.index + 1
-        if question.selected_keys:
+        row = page.locator(QUESTION_SEL).nth(question.index)
+        if question.selected_keys or (question.qtype == 'fill' and
+                (values := await control_values(await text_controls(row))) and all(values)):
             answered += 1
-            logger.info(f"考试本轮第 {number} 题已有答案，保留不覆盖。")
+            review_answer(number, question, existing=True)
             continue
-        if not question.is_choice:
-            if question.qtype=='fill':
-                row=page.locator(QUESTION_SEL).nth(question.index)
-                values=await control_values(await text_controls(row))
-                if values and all(values):
-                    answered+=1
-                    logger.info(f'考试本轮第 {number} 题已有文字答案，保留不覆盖。')
-                    continue
-                result=cache.get(question) if use_cache else None
-                if result is None and provider:result=await provider.solve(question)
-                if isinstance(result,AnswerResult) and not result.empty and await fill_work_question(row,LAYOUTS[0],question,result):
-                    answered+=1
-                    logger.info(f'考试本轮第 {number} 题已通过正常编辑器填写。')
-                continue
-            logger.warn(f"{question.describe()} 暂不支持自动填写，请人工处理。")
+        if not question.is_choice and question.qtype != 'fill':
+            review_answer(number, question)
             continue
         result = cache.get(question) if use_cache else None
         if result is None and provider:
             result = await provider.solve(question)
         if not isinstance(result, AnswerResult) or result.empty:
-            logger.warn(f"{question.describe()} 未找到答案，留空。")
+            review_answer(number, question)
             continue
-        keys = match_option(result, question)
-        if question.qtype == "multiple" and len(keys) < 2:
-            logger.warn(f"考试本轮第 {number} 题是多选题，但本次答案仅可靠匹配到 {len(keys)} 个选项，留空供人工检查。")
-            continue
-        if keys and await fill_exam_answer(page, question, keys, number):
-            answered += 1
-            logger.info(f"考试本轮第 {number} 题（{question.qtype}）页面已选中：{'+'.join(keys)}")
+        if question.qtype == 'fill':
+            current = await extract_exam_questions(page, False, only_index=question.index)
+            filled = bool(current and current[0].fingerprint == question.fingerprint
+                          and await fill_work_question(row, LAYOUTS[0], question, result))
+        else:
+            keys = match_option(result, question)
+            filled = bool(keys and (question.qtype != "multiple" or len(keys) >= 2)
+                          and await fill_exam_answer(page, question, keys, number))
+        review_answer(number, question, result, filled=filled)
+        answered += int(filled)
     return answered, len(questions)
 
 
@@ -201,23 +193,29 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
     except Exception:
         logger.warn("考试题目未出现；可能尚未开考、需要验证或页面结构不同，请人工检查。")
         return False
-    logger.info("已识别学习通独立考试。AI 仅作答一次，不执行换答案试错。", shift=True)
-    total_seen = 0
+    logger.info("已识别学习通独立考试。仅填写最终答案，不执行换答案试错。", shift=True)
+    total_seen = total_answered = 0
     seen_pages: set[tuple[str, ...]] = set()
     for _ in range(300):
         if should_stop():
             return False
         before = await extract_exam_questions(page, capture_image=bool(provider))
         signature = tuple(q.fingerprint for q in before)
-        if not signature:
+        if not signature or len(before) != await page.locator(QUESTION_SEL).count():
             logger.warn("考试题目结构无法识别，已停止翻页，保留页面供人工检查。")
-            break
+            return False
         if signature in seen_pages:
             logger.warn("考试页面没有出现新题，已停止翻页以免循环。")
-            break
+            return False
         seen_pages.add(signature)
         answered, count = await _answer_visible(page, before, provider, cache, use_cache, total_seen)
         total_seen += count
+        total_answered += answered
+        current = await extract_exam_questions(page, False)
+        if (tuple(q.fingerprint for q in current) != signature
+                or await page.locator(QUESTION_SEL).count() != count):
+            logger.warn("考试页面题目发生变化，停止翻页，请人工核对。")
+            return False
         next_button = page.locator(NEXT_SEL).first
         if (count != 1 or not await next_button.count()
                 or not await next_button.is_visible() or not await next_button.is_enabled()
@@ -226,8 +224,10 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
                 await asyncio.sleep(0.8)
                 final_state = await extract_exam_questions(page, capture_image=False)
                 text_ready=bool(final_state and final_state[0].qtype=='fill' and all(await control_values(await text_controls(page.locator(QUESTION_SEL).first))))
-                if not final_state or not (final_state[0].selected_keys or text_ready):
+                if (not final_state or final_state[0].fingerprint != signature[0]
+                        or not (final_state[0].selected_keys or text_ready)):
                     logger.warn(f"考试本轮第 {total_seen} 题页面选项未保持选中，请人工补答。")
+                    return False
                 else:
                     hidden = page.locator(QUESTION_SEL).first.locator(
                         'input[type="hidden"][name^="answer"]:not([name^="answertype"])'
@@ -237,6 +237,7 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
                         for i in range(await hidden.count())
                     ]):
                         logger.warn(f"考试本轮第 {total_seen} 题选项可见，但答案字段仍为空，请人工确认保存。")
+                        return False
             break
         await next_button.click(timeout=3000)
         for _ in range(20):
@@ -248,7 +249,8 @@ async def study_exam(page: Page, url: str, provider: AnswerProvider | None,
                 break
         else:
             logger.warn("点击下一题后题目未变化，已停止，防止重复作答。")
-            break
-    logger.info(f"考试本轮已查看 {total_seen} 题；请在浏览器核对后手动交卷。", shift=True)
-
-    return True
+            return False
+    else:
+        return False
+    logger.info(f"考试本轮已查看 {total_seen} 题，确认填写 {total_answered} 题，请核对后手动交卷。", shift=True)
+    return await question_count_matches(page, total_answered, exam=True) and total_seen == total_answered

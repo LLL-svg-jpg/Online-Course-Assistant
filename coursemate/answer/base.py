@@ -142,7 +142,7 @@ class AnswerResult:
     option_keys: list[str] = field(default_factory=list)
     option_texts: list[str] = field(default_factory=list)
     text: str = ""              # 填空/简答题的答案
-    confidence: float = 0.0     # 0~1，低置信度会在日志里显著标注
+    confidence: float = 0.0     # 0~1，AI 自评置信度
     reasoning: str = ""
     source: str = "none"        # cache / ai / none
 

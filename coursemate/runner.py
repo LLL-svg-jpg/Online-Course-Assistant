@@ -671,10 +671,9 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                         raise StopRequested
                     logger.warn("智慧树测试/考试未完成，保留页面供人工检查。")
                     completed = False
-                    if config.keep_browser_open:
-                        while not should_stop():
-                            await asyncio.sleep(0.5)
-                        raise StopRequested
+                    retain_failure_page = True
+                    retained_contexts.add(context)
+                    page = None
                     continue
                 if is_exam_url(url):
                     if not config.answer_enabled:
@@ -696,10 +695,9 @@ async def _run_once(config: Config, should_stop=_noop_stop, plan_store=None) -> 
                         raise StopRequested
                     logger.warn("独立考试未完成，保留当前页面供人工检查。")
                     completed = False
-                    if config.keep_browser_open:
-                        while not should_stop():
-                            await asyncio.sleep(0.5)
-                        raise StopRequested
+                    retain_failure_page = True
+                    retained_contexts.add(context)
+                    page = None
                     continue
                 tasks = [
                     asyncio.create_task(playback_worker(page, adapter), name="playback"),

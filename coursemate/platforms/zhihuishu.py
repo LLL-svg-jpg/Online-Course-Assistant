@@ -18,6 +18,7 @@ from ..answer.base import AnswerResult, Option, Question, visual_identity
 from ..logger import Logger
 from ..learning_resources import set_media_mute
 from .base import Lesson, PlatformAdapter, register
+from .login import login_visible, password_form
 
 logger = Logger()
 
@@ -107,12 +108,8 @@ class ZhihuishuAdapter(PlatformAdapter):
     # 判定"还在登录流程里"的域名前缀
     LOGIN_HOSTS = ("login.", "passport.")
 
-    # 登录表单选择器（2026-09 在真实页面实测）。
-    # 注意：新登录页的 input id 是 el-id-1784-18 这种每次加载都变的动态值，
-    # 绝对不能拿 id 当选择器，只能用 name / type / class。
-    USERNAME_SEL = 'input[name="mobile"]'
-    PASSWORD_SEL = 'input[type="password"]'
-    LOGIN_BTN_SEL = ".btn-block__grandient_login"
+    PASSWORD_HOSTS = {"login.zhihuishu.com", "passport.zhihuishu.com", "onlineservice-api.zhihuishu.com"}
+    LOGIN_BTN_SEL = ".btn-block__grandient_login, .btn-block__gradient_login, #loginBtn"
     AGREEMENT_SELECTORS = (
         '#agreement input[type="checkbox"]',
         '.agreement input[type="checkbox"]',
@@ -246,21 +243,15 @@ class ZhihuishuAdapter(PlatformAdapter):
     # ---------- 刷课主线 ----------
 
     async def is_logged_in(self, page: Page) -> bool:
-        """按域名判断，而不是找某个元素。
-
-        以前用"登录框消失"来判定，结果智慧树换了登录页后旧选择器全部失效，
-        元素不存在天然等于 hidden，程序当场认为登录成功，然后拿着未登录的
-        会话去开课程页——平台回了 404。这类误判必须从判据上根除。
-        """
-        host = urlparse(page.url).hostname or ""
-        if not host:  # about:blank 等尚未导航的状态
+        url = urlparse(page.url)
+        host = url.hostname or ""
+        if not host.endswith(".zhihuishu.com") or host.startswith(self.LOGIN_HOSTS):
             return False
-        if not host.endswith(".zhihuishu.com") or any(host.startswith(p) for p in self.LOGIN_HOSTS):
+        if host in self.PASSWORD_HOSTS and "login" in url.path.lower():
             return False
         try:
-            username = page.locator(self.USERNAME_SEL).first
-            return not (await username.count() and await username.is_visible())
-        except Exception:
+            return not await login_visible(page) and not await page.locator('input[name="mobile"]:visible').count()
+        except PlaywrightError:
             return False
 
     async def login(self, page: Page, context: BrowserContext, username: str, password: str) -> None:
@@ -269,48 +260,25 @@ class ZhihuishuAdapter(PlatformAdapter):
         login_url = task_url if (parsed.hostname == "onlineservice-api.zhihuishu.com"
                                  and parsed.path == "/gateway/f/v1/login/gologin") else self.login_url
         await page.goto(login_url, wait_until="domcontentloaded")
-        # 登录页是 SPA，且 passport 域会重定向到 login 域，要等它渲染完
-        await page.wait_for_timeout(3000)
-        if await self.is_logged_in(page):
-            logger.info("检测到已登录，跳过登录步骤。")
-            return
+        await self._login_current(page, username, password)
 
-        try:
-            await page.wait_for_selector(self.USERNAME_SEL, state="visible", timeout=20000)
-        except Exception:
-            logger.warn(
-                "没有认出登录表单，可能是智慧树又改版了。"
-                "请在浏览器里手动完成登录，程序会等你。", shift=True)
-
-        try:
-            await self._accept_login_agreement(page)
-        except Exception as exc:
-            logger.warn(f"自动勾选登录协议未成功，请手动确认：{Logger.summarize(exc)}")
-
-        if username and password:
-            logger.info("正在自动填写账号密码...")
+    async def _login_current(self, page, username, password, entry=None):
+        form = await password_form(page, self.PASSWORD_HOSTS, self.LOGIN_BTN_SEL, self.is_logged_in, entry)
+        if form:
+            scope, user, secret, button = form
             try:
-                await page.fill(self.USERNAME_SEL, username, timeout=10000)
-                await page.fill(self.PASSWORD_SEL, password, timeout=10000)
-                await page.wait_for_timeout(600)
-                await page.click(self.LOGIN_BTN_SEL, timeout=10000)
-                logger.info("已提交登录，等待跳转...")
-            except Exception as exc:
-                logger.warn(f"自动登录未能完成，请手动操作：{Logger.summarize(exc)}", shift=True)
-            logger.warn(
-                "若出现未识别的登录提示或验证未自动通过，请在等待时限内手动完成。", shift=True)
-        else:
-            logger.warn("未配置账号密码，请在浏览器窗口中手动登录...", shift=True)
-
-        # 以"离开登录域名"作为成功判据，等人操作所以超时给足
-        waited = 0
-        while waited < 24 * 3600:
-            await asyncio.sleep(2)
-            waited += 2
-            if await self.is_logged_in(page):
-                return
-            if waited % 60 == 0:
-                logger.info(f"仍在等待登录完成...（已等 {waited // 60} 分钟）")
+                await self._accept_login_agreement(scope)
+                if username and password:
+                    await user.fill(username, timeout=5000)
+                    await secret.fill(password, timeout=5000)
+                    await button.click(timeout=5000)
+                    logger.info("已提交智慧树登录，等待平台确认。")
+                else:
+                    logger.warn("未配置账号密码，请在浏览器中手动登录。")
+            except PlaywrightError:
+                logger.warn("智慧树登录表单已变化或被遮挡，请在浏览器中确认。")
+        while not await self.is_logged_in(page):
+            await asyncio.sleep(.5)
 
     # 打开课程页后用来识别"这不是课程页"的特征
     ERROR_HINTS = ("404", "页面不存在", "找不到", "无权限", "not found", "出错了")

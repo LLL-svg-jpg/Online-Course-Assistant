@@ -55,6 +55,8 @@ enabled = true
 # 原因：答错的题平台会重新弹出，只答一次会让同一道题无限重弹，视频卡住不动。
 # 开启后进入自动尝试；学习通缺少可靠反馈，可能首次提交后即停止；智慧职教弹题尚未适配。
 retry_until_correct = true
+# AI 置信度低于 70% 时独立复核，答案不一致时再综合判断
+review_low_confidence = false
 # 视频弹题只在 retry_until_correct = false 时使用；独立章节测验答完后也使用此开关
 auto_submit = false
 # 正式考试只允许手动交卷，保留旧版兼容字段

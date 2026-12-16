@@ -11,6 +11,8 @@ import re
 import sqlite3
 import tempfile
 import threading
+from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 
 from .base import AnswerResult, Question, question_stem
@@ -124,13 +126,32 @@ class AnswerCache:
                 )
             self._conn.execute("INSERT INTO cache_migrations VALUES (?)", ("knowledge-feedback-v1",))
 
+    def _reordered_legacy_key(self, question: Question) -> str | None:
+        # 旧库不存完整选项，只在能由全部选项重建原指纹时才接受。限制排列数。
+        if not question.is_choice or not 2 <= len(question.options) <= 6:
+            return None
+        stem = question_stem(question.stem)
+        candidates = {key for key, old_stem in self._conn.execute(
+            "SELECT fingerprint,stem FROM answers WHERE length(fingerprint)=32 AND qtype=?",
+            (question.qtype,),
+        ) if question_stem(old_stem) == stem}
+        if not candidates:
+            return None
+        hits = candidates.intersection(
+            replace(question, options=list(order)).legacy_fingerprint for order in permutations(question.options)
+        )
+        return hits.pop() if len(hits) == 1 else None
+
     def find_key(self, question: Question) -> str | None:
         key = question.cache_key
         if self._conn.execute("SELECT 1 FROM answers WHERE fingerprint=?", (key,)).fetchone():
             return key
         previous = [question.previous_cache_key]
         if not question.image_identity:
-            previous.append(question.legacy_fingerprint)
+            if old_key := self._reordered_legacy_key(question):
+                previous.append(old_key)
+            elif not question.is_choice or len(question.options) > 6:
+                previous.append(question.legacy_fingerprint)
         for old in previous:
             record = self._conn.execute(
                 "SELECT stem,qtype,option_keys,option_texts FROM answers WHERE fingerprint=?", (old,)

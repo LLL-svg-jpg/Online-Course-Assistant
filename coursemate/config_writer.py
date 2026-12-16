@@ -67,6 +67,8 @@ enabled = {answer_enabled}
 # 开启后进入自动尝试；学习通缺少可靠反馈，可能首次提交后即停止；智慧职教弹题尚未适配。
 # 关闭则只填一次，是否提交由 auto_submit 控制。
 retry_until_correct = {retry_until_correct}
+# AI 置信度低于 70% 时独立复核，答案不一致时再综合判断
+review_low_confidence = {review_low_confidence}
 # 平时测验答完后自动提交，视频弹题只在关闭重试时使用此开关
 auto_submit = {auto_submit}
 # 正式考试只允许手动交卷，保留旧版兼容字段
@@ -174,6 +176,7 @@ def dump_config(data: dict[str, Any]) -> str:
         zhihuishu_daily_action=_esc(data.get("zhihuishu_daily_action", "end")),
         answer_enabled=_bool(data.get("answer_enabled", True)),
         retry_until_correct=_bool(data.get("retry_until_correct", True)),
+        review_low_confidence=_bool(data.get("review_low_confidence", False)),
         auto_submit=_bool(data.get("auto_submit", False)),
         provider=_esc(data.get("provider", "anthropic")),
         api_key=_esc(data.get("api_key", "")),

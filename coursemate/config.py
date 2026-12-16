@@ -400,6 +400,10 @@ class Config:
             return 45.0
 
     @property
+    def review_low_confidence(self) -> bool:
+        return bool(self._get("answer", "review_low_confidence", False))
+
+    @property
     def answer_cache(self) -> bool:
         return bool(self._get("answer", "cache", True))
 

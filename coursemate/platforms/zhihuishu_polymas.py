@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from ..logger import Logger
 from ..zhihuishu_assessment import assessment_kind
 from .base import Lesson, register
+from .login import login_visible
 from .zhihuishu import ZhihuishuAdapter, player_pointer
 from .zhihuishu_smart import ZhihuishuSmartAdapter
 
@@ -43,14 +44,15 @@ class ZhihuishuPolymasAdapter(ZhihuishuAdapter):
     async def is_logged_in(self, page):
         p = urlsplit(page.url)
         if p.hostname and (p.hostname == 'polymas.com' or p.hostname.endswith('.polymas.com')):
+            if await login_visible(page):
+                return False
             return bool(await page.locator('.source-icon, .el-tree-node, .header-title-wrap, .questionContent, .q_main, .question-item .qeustion-content, .question-item .combination-content').count())
         return await super().is_logged_in(page)
 
     async def login(self, page, context, username, password):
         await page.goto(self.task_url, wait_until='domcontentloaded', timeout=45000)
-        logger.info('教学空间使用当前浏览器登录态；如跳转登录，请在窗口中完成。')
-        while not await self.is_logged_in(page):
-            await asyncio.sleep(.5)
+        entry = re.compile(r'^(?:使用)?智慧树(?:账号)?登录$')
+        await self._login_current(page, username, password, entry)
 
     async def open_course(self, page, url):
         await page.goto(url, wait_until='domcontentloaded', timeout=45000)
